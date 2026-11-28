@@ -2016,16 +2016,19 @@ class TestTelegramProactiveRelay(unittest.TestCase):
     def test_format_remind_local_time_naive_and_aware_iso_consistency(self) -> None:
         from datetime import datetime, timedelta, timezone
 
+        local_sample = datetime(2026, 11, 29, 9, 30, 0).astimezone()
+        local_offset_hours = (local_sample.utcoffset() or timedelta(0)).total_seconds() / 3600.0
         tz8 = timezone(timedelta(hours=8))
         clock = [datetime(2026, 11, 29, 9, 0, 0, tzinfo=tz8).timestamp()]
         bridge = self._make_bridge(clock_holder=clock, tz_offset_hours=8)
+        bridge_host_local = self._make_bridge(clock_holder=clock, tz_offset_hours=local_offset_hours)
 
-        # Naive ISO must be interpreted in bridge local timezone (no +8h UTC shift)
+        # Naive ISO matches store._is_due (system local time) without spurious UTC +offset shift
         self.assertEqual(
-            bridge._format_remind_local_time("2026-11-29T09:30:00"),
+            bridge_host_local._format_remind_local_time("2026-11-29T09:30:00"),
             "2026-11-29 09:30",
         )
-        # Aware UTC and non-UTC ISO timestamps still convert to local timezone
+        # Aware UTC and non-UTC ISO timestamps always convert to bridge._tz (+08:00)
         self.assertEqual(
             bridge._format_remind_local_time("2026-11-29T01:30:00Z"),
             "2026-11-29 09:30",
@@ -2039,28 +2042,28 @@ class TestTelegramProactiveRelay(unittest.TestCase):
             "2026-11-29 09:30",
         )
 
-        # Verify _format_remind_list renders naive local ISO without 8h drift
-        rendered = bridge._format_remind_list(
+        # Verify _format_remind_list renders naive local ISO without +offset drift
+        utc_equiv = local_sample.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        rendered = bridge_host_local._format_remind_list(
             {
                 "ok": True,
                 "schedules": [
                     {"id": 1, "trigger_at": "2026-11-29T09:30:00", "label": "喝水提醒"},
-                    {"id": 2, "trigger_at": "2026-11-29T01:30:00Z", "label": "早会提醒"},
+                    {"id": 2, "trigger_at": utc_equiv, "label": "早会提醒"},
                 ],
             }
         )
         self.assertIn("2026-11-29 09:30", rendered)
-        self.assertNotIn("2026-11-29 17:30", rendered)
         self.assertIn("喝水提醒", rendered)
         self.assertIn("早会提醒", rendered)
 
-        # Negative timezone offset sanity check: naive timestamps are interpreted in
-        # bridge._tz directly (immune to host OS timezone differences), while aware
-        # UTC timestamps convert to bridge._tz.
+        # Negative timezone offset sanity check: naive timestamps follow store._is_due
+        # (interpreted in system local timezone) before formatting in self._tz.
         bridge_neg = self._make_bridge(clock_holder=clock, tz_offset_hours=-5)
+        expected_neg = local_sample.astimezone(bridge_neg._tz).strftime("%Y-%m-%d %H:%M")
         self.assertEqual(
             bridge_neg._format_remind_local_time("2026-11-29T09:30:00"),
-            "2026-11-29 09:30",
+            expected_neg,
         )
         self.assertEqual(
             bridge_neg._format_remind_local_time("2026-11-29T14:30:00Z"),
