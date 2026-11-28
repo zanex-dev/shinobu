@@ -1,4 +1,6 @@
-# 更新日志
+# 更新日志 (Changelog)
+
+[English](./CHANGELOG.md) | **简体中文**
 
 本文件记录 `shinobu-core`（`shinobu-public`）的所有重要版本变更。
 
