@@ -22,6 +22,7 @@ import ipaddress
 import json
 import re
 import sys
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -141,6 +142,9 @@ def load_upstream_config(path: Path) -> dict[str, Any]:
         return default_cfg
 
 
+_UPSTREAM_SAVE_LOCK = threading.Lock()
+
+
 def save_upstream_config(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
     if base_url:
@@ -162,40 +166,41 @@ def save_upstream_config(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     import tempfile
     import time
 
-    path.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
-    tmp_path: str | None = None
-    try:
-        with tempfile.NamedTemporaryFile(
-            mode="w",
-            encoding="utf-8",
-            dir=str(path.parent),
-            prefix=f".{path.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as fh:
-            tmp_path = fh.name
-            fh.write(payload)
-            fh.flush()
-            try:
-                os.fsync(fh.fileno())
-            except OSError:
-                pass
-        for attempt in range(5):
-            try:
-                os.replace(tmp_path, path)
-                tmp_path = None
-                break
-            except PermissionError:
-                if attempt == 4:
-                    raise
-                time.sleep(0.01 * (attempt + 1))
-    finally:
-        if tmp_path is not None:
-            try:
-                os.unlink(tmp_path)
-            except OSError:
-                pass
+    with _UPSTREAM_SAVE_LOCK:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
+        tmp_path: str | None = None
+        try:
+            with tempfile.NamedTemporaryFile(
+                mode="w",
+                encoding="utf-8",
+                dir=str(path.parent),
+                prefix=f".{path.name}.",
+                suffix=".tmp",
+                delete=False,
+            ) as fh:
+                tmp_path = fh.name
+                fh.write(payload)
+                fh.flush()
+                try:
+                    os.fsync(fh.fileno())
+                except OSError:
+                    pass
+            for attempt in range(10):
+                try:
+                    os.replace(tmp_path, path)
+                    tmp_path = None
+                    break
+                except PermissionError:
+                    if attempt == 9:
+                        raise
+                    time.sleep(0.01 * (attempt + 1))
+        finally:
+            if tmp_path is not None:
+                try:
+                    os.unlink(tmp_path)
+                except OSError:
+                    pass
     return normalized
 
 

@@ -249,6 +249,15 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 candidate = tokens[0].strip()
                 if candidate and self._ctx.verify_token(candidate):
                     return True
+        # Drain bounded request body before closing socket so Windows TCP never sends RST (WinError 10053)
+        raw_len = self.headers.get("Content-Length")
+        if raw_len:
+            try:
+                body_len = int(raw_len.strip())
+                if 0 < body_len <= MAX_BODY_BYTES:
+                    _ = self.rfile.read(body_len)
+            except Exception:
+                pass
         headers = {"WWW-Authenticate": "Bearer"}
         if extra_headers:
             headers.update(extra_headers)

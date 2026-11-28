@@ -151,8 +151,13 @@ class CloudSandboxTerminal:
             return anchor
         if raw == "~" or raw.startswith(("~/", "~\\")):
             raise SandboxPathError(f"home path expansion is forbidden outside sandbox: {raw}")
-        if (_DRIVE_ABS_RE.match(raw) or _DRIVE_REL_RE.match(raw)) and not Path(raw).is_absolute():
-            raise SandboxPathError(f"drive-relative path is forbidden: {raw}")
+        if (
+            _DRIVE_ABS_RE.match(raw)
+            or _DRIVE_REL_RE.match(raw)
+            or _is_win_unc_path(raw)
+            or _is_win_root_relative_path(raw)
+        ) and not Path(raw).is_absolute():
+            raise SandboxPathError(f"windows root/drive/UNC path is forbidden outside sandbox: {raw}")
 
         candidate = Path(raw)
         resolved = (

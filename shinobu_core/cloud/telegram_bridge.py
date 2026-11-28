@@ -611,10 +611,7 @@ class TelegramBotBridge:
         except ValueError:
             return raw
         if dt.tzinfo is None:
-            try:
-                dt = dt.astimezone()
-            except (OSError, OverflowError, ValueError):
-                dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+            dt = dt.replace(tzinfo=self._tz)
         return dt.astimezone(self._tz).strftime("%Y-%m-%d %H:%M")
 
     def _format_remind_list(self, raw: Any) -> str:

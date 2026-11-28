@@ -288,17 +288,30 @@ def _which_without_cwd(raw: str, *, path: str | None = None) -> str | None:
     if not explicit_dirs:
         return None
 
+    if os.name == "nt" and not Path(raw).suffix:
+        raw_exts = os.environ.get("PATHEXT", ".COM;.EXE;.BAT;.CMD").split(os.pathsep)
+        names = [raw] + [raw + ext.strip() for ext in raw_exts if ext.strip()]
+    else:
+        names = [raw]
+
     for entry in explicit_dirs:
-        candidate = shutil.which(os.path.join(entry, raw))
-        if not candidate:
-            continue
-        try:
-            cand_parent_norm = os.path.normcase(str(Path(candidate).resolve().parent))
-            if cand_parent_norm == cwd_norm and not cwd_explicitly_in_path:
+        if not cwd_explicitly_in_path:
+            try:
+                if os.path.normcase(str(Path(entry).resolve())) == cwd_norm:
+                    continue
+            except OSError:
+                pass
+        for name in names:
+            candidate = shutil.which(os.path.join(entry, name))
+            if not candidate:
                 continue
-        except OSError:
-            pass
-        return candidate
+            try:
+                cand_parent_norm = os.path.normcase(str(Path(candidate).resolve().parent))
+                if cand_parent_norm == cwd_norm and not cwd_explicitly_in_path:
+                    continue
+            except OSError:
+                pass
+            return candidate
     return None
 
 

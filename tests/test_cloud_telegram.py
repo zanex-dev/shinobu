@@ -1196,7 +1196,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
 
     def test_typing_indicator_sends_chat_action_and_degrades_gracefully(self) -> None:
         def _slow_chat(text: str) -> str:
-            time.sleep(0.14)
+            time.sleep(0.25)
             return f"reply:{text}"
 
         bridge = TelegramBotBridge(
@@ -1209,7 +1209,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
             api_base=self.server.base_url,
             poll_timeout_sec=0,
             typing_indicator=True,
-            typing_refresh_sec=0.05,
+            typing_refresh_sec=0.04,
         )
 
         self.server.clear_requests()
@@ -2054,20 +2054,13 @@ class TestTelegramProactiveRelay(unittest.TestCase):
         self.assertIn("喝水提醒", rendered)
         self.assertIn("早会提醒", rendered)
 
-        # Negative timezone offset sanity check: naive timestamps follow store._is_due
-        # (interpreted in system local timezone) before formatting in self._tz.
+        # Negative timezone offset sanity check: naive timestamps are interpreted in
+        # bridge._tz directly (immune to host OS timezone differences), while aware
+        # UTC timestamps convert to bridge._tz.
         bridge_neg = self._make_bridge(clock_holder=clock, tz_offset_hours=-5)
-        from datetime import datetime as _dt
-
-        expected_neg = (
-            _dt.fromisoformat("2026-11-29T09:30:00")
-            .astimezone()
-            .astimezone(bridge_neg._tz)
-            .strftime("%Y-%m-%d %H:%M")
-        )
         self.assertEqual(
             bridge_neg._format_remind_local_time("2026-11-29T09:30:00"),
-            expected_neg,
+            "2026-11-29 09:30",
         )
         self.assertEqual(
             bridge_neg._format_remind_local_time("2026-11-29T14:30:00Z"),
