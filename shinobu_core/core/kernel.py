@@ -564,6 +564,18 @@ class ShinobuKernel:
 
         return batch_records
 
+    def close(self) -> None:
+        """Close all attached plugins that expose a ``close()`` hook (fault-isolated)."""
+        with self._lock:
+            plugins = list(self._plugins.items())
+        for plugin_name, plugin in plugins:
+            close_fn = getattr(plugin, "close", None)
+            if callable(close_fn):
+                try:
+                    close_fn()
+                except Exception:
+                    logger.exception("Plugin %r failed in close()", plugin_name)
+
 
 __all__ = [
     "DISABLE_PLUGINS_ENV",

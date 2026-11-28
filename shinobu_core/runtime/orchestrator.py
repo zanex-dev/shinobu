@@ -710,6 +710,92 @@ class Orchestrator:
             episode_id,
         )
 
+    def _collect_superseded_builtin_tools(self) -> set[str]:
+        superseded: set[str] = set()
+        if self.kernel is None:
+            return superseded
+        plugins = getattr(self.kernel, "plugins", None)
+        if isinstance(plugins, dict):
+            plugin_iter = plugins.values()
+        elif isinstance(plugins, (list, tuple, set)):
+            plugin_iter = plugins
+        else:
+            plugin_iter = ()
+        for plugin in plugin_iter:
+            raw = getattr(plugin, "superseded_builtin_tools", ())
+            if isinstance(raw, str):
+                name = raw.strip()
+                if name:
+                    superseded.add(name)
+            elif isinstance(raw, (list, tuple, set, frozenset)):
+                for item in raw:
+                    if isinstance(item, str):
+                        name = item.strip()
+                        if name:
+                            superseded.add(name)
+        superseded.discard("set_mood")
+        return superseded
+
+    def _collect_before_turn_blocks(
+        self,
+        ep_id: str,
+        user_text: str,
+        frozen_prefix: str,
+        history: list[dict[str, Any]],
+    ) -> list[str]:
+        bus = self._get_hook_bus()
+        if bus is None:
+            return []
+        base_msgs: list[dict[str, Any]] = [
+            {"role": "system", "content": frozen_prefix},
+            *history,
+            {"role": "user", "content": user_text},
+        ]
+        base_len = len(base_msgs)
+        results = bus.emit(
+            "before_turn",
+            {
+                "episode_id": ep_id,
+                "user_message": user_text,
+                "messages": list(base_msgs),
+            },
+        )
+        if not results:
+            return []
+
+        blocks: list[str] = []
+        seen: set[str] = set()
+
+        def _append_piece(raw_content: Any) -> None:
+            if not isinstance(raw_content, str):
+                return
+            piece = raw_content.strip()
+            if piece and piece not in seen:
+                seen.add(piece)
+                blocks.append(piece)
+
+        def _extract_tail_messages(msgs: list[Any]) -> None:
+            if len(msgs) <= base_len:
+                return
+            for item in msgs[base_len:]:
+                if isinstance(item, dict):
+                    _append_piece(item.get("content"))
+                elif isinstance(item, str):
+                    _append_piece(item)
+
+        for res in results:
+            if isinstance(res, list):
+                _extract_tail_messages(res)
+            elif isinstance(res, dict):
+                whisper_msg = res.get("whisper_message")
+                if isinstance(whisper_msg, dict):
+                    _append_piece(whisper_msg.get("content"))
+                res_msgs = res.get("messages")
+                if isinstance(res_msgs, list):
+                    _extract_tail_messages(res_msgs)
+
+        return blocks
+
     def _collect_tools(
         self,
         episode_id: str,
@@ -725,9 +811,12 @@ class Orchestrator:
                 )
             )
 
-        tools: list[ToolSpec] = list(
-            build_memory_tools(self.store, episode_id, on_mood=_on_mood)
-        )
+        superseded = self._collect_superseded_builtin_tools()
+        tools: list[ToolSpec] = [
+            t
+            for t in build_memory_tools(self.store, episode_id, on_mood=_on_mood)
+            if t.name not in superseded
+        ]
         seen_names = {t.name for t in tools}
 
         if self.kernel is not None:
@@ -868,14 +957,27 @@ class Orchestrator:
         self.store.append_turn(ep_id, "user", text)
         self._touch_activity(ep_id)
 
-        recall_block = _build_auto_recall_block(
-            self.store,
-            text,
-            active_episode_id=ep_id,
-            limit=self.auto_recall_limit,
-            max_chars=self.auto_recall_max_chars,
+        superseded = self._collect_superseded_builtin_tools()
+        recall_block = (
+            ""
+            if "recall_memory" in superseded
+            else _build_auto_recall_block(
+                self.store,
+                text,
+                active_episode_id=ep_id,
+                limit=self.auto_recall_limit,
+                max_chars=self.auto_recall_max_chars,
+            )
         )
         initial_user_text = f"{text}{recall_block}" if recall_block else text
+        before_turn_blocks = self._collect_before_turn_blocks(
+            ep_id,
+            text,
+            frozen_prefix_text,
+            working_history,
+        )
+        if before_turn_blocks:
+            initial_user_text = "\n\n".join([initial_user_text, *before_turn_blocks])
 
         mood_queue: list[Event] = []
         tools = self._collect_tools(ep_id, mood_queue)
@@ -1044,6 +1146,7 @@ class Orchestrator:
                 "done",
                 {
                     "episode_id": ep_id,
+                    "user_message": text,
                     "text": final_text,
                     "prefix_sha256": frozen_sha256,
                     "tool_rounds": tool_rounds,
@@ -1134,6 +1237,15 @@ class Orchestrator:
         self._reset_episode_reasoning(
             reason="archive_and_reset",
             closed_episode_id=ep_id,
+        )
+        self._emit_hook(
+            "episode_archived",
+            {
+                "episode_id": ep_id,
+                "closed_episode_id": ep_id,
+                "turn_count": turn_count,
+                "summary": final_summary,
+            },
         )
 
         return {

@@ -1311,6 +1311,155 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
         self.assertEqual(calls["n"], 2)
         self.assertEqual(engine.requests[-1].reasoning_effort, "high")
 
+    def test_superseded_builtin_tools_and_skip_auto_recall(self) -> None:
+        # Seed a closed episode with searchable memory so legacy auto-recall would normally trigger.
+        seed_orch = Orchestrator(
+            home=self.home,
+            store=self.store,
+            engine=MockEngine(scripted_replies=["记住你喜欢乌龙茶啦"]),
+            kernel=ShinobuKernel(),
+        )
+        list(seed_orch.send_message("我喜欢喝冷泡乌龙茶和抹茶拿铁"))
+        seed_orch.archive_and_reset(summary="聊了乌龙茶喜好")
+
+        class _SupersededPlugin:
+            name = "mock_memory_extension"
+            superseded_builtin_tools = ("recall_memory", "note_memory", "set_mood")
+
+        self.kernel.attach_plugin("mock_memory_extension", _SupersededPlugin())
+        self.kernel.register_tool(
+            ToolSpec(
+                name="ext_hybrid_recall",
+                description="External hybrid recall tool.",
+                parameters={"type": "object", "properties": {}},
+                handler=lambda: "ok",
+            )
+        )
+
+        engine = MockEngine(scripted_replies=["好的，记住乌龙茶了！"])
+        orch = Orchestrator(
+            home=self.home,
+            store=self.store,
+            engine=engine,
+            kernel=self.kernel,
+        )
+
+        list(orch.send_message("我之前喜欢喝什么乌龙茶？"))
+        req = engine.requests[-1]
+        tool_names = {t.name for t in req.tools}
+
+        # Superseded memory tools are hidden; set_mood can never be suppressed; plugin tool stays.
+        self.assertNotIn("recall_memory", tool_names)
+        self.assertNotIn("note_memory", tool_names)
+        self.assertIn("set_mood", tool_names)
+        self.assertIn("ext_hybrid_recall", tool_names)
+        # Legacy auto-recall block is skipped when recall_memory is superseded.
+        self.assertEqual(req.user_text, "我之前喜欢喝什么乌龙茶？")
+
+    def test_before_turn_tail_injection_preserves_l0_and_done_user_message(self) -> None:
+        done_hook_events = []
+
+        def _hook_list_return(payload: dict) -> list[dict]:
+            return [
+                *payload["messages"],
+                {"role": "system", "content": "[ExtBlock-A] memory recall snippet"},
+            ]
+
+        def _hook_whisper_return(payload: dict) -> dict:
+            return {
+                "whisper_message": {
+                    "role": "system",
+                    "content": "[ExtBlock-B] proactive whisper hint",
+                }
+            }
+
+        def _hook_dict_messages_with_dup(payload: dict) -> dict:
+            return {
+                "messages": [
+                    *payload["messages"],
+                    {"role": "system", "content": "[ExtBlock-A] memory recall snippet"},
+                    {"role": "system", "content": "[ExtBlock-C] extra trailing context"},
+                ]
+            }
+
+        self.kernel.hooks.on("before_turn", _hook_list_return)
+        self.kernel.hooks.on("before_turn", _hook_whisper_return)
+        self.kernel.hooks.on("before_turn", _hook_dict_messages_with_dup)
+        self.kernel.hooks.on("done", lambda ev: done_hook_events.append(ev))
+
+        engine = MockEngine(scripted_replies=["收到第一句", "收到第二句"])
+        orch = Orchestrator(
+            home=self.home,
+            store=self.store,
+            engine=engine,
+            kernel=self.kernel,
+        )
+
+        events1 = list(orch.send_message("第一轮原始消息"))
+        ep1 = orch.active_prefix
+        assert ep1 is not None
+        self.assertTrue(verify_frozen(ep1))
+
+        req1 = engine.requests[0]
+        # Tail blocks are appended with \n\n and deduplicated; L0 system_prefix is untouched.
+        self.assertEqual(
+            req1.user_text,
+            "第一轮原始消息\n\n"
+            "[ExtBlock-A] memory recall snippet\n\n"
+            "[ExtBlock-B] proactive whisper hint\n\n"
+            "[ExtBlock-C] extra trailing context",
+        )
+        self.assertEqual(req1.user_text.count("[ExtBlock-A]"), 1)
+        self.assertNotIn("[ExtBlock-A]", req1.system_prefix)
+        self.assertNotIn("[ExtBlock-B]", req1.system_prefix)
+
+        # Persisted user turn in SQLite remains raw text without injected blocks.
+        stored_turns = self.store.get_turns(ep1.episode_id)
+        self.assertEqual(stored_turns[0]["role"], "user")
+        self.assertEqual(stored_turns[0]["content"], "第一轮原始消息")
+
+        done1 = [e for e in events1 if e.kind == "done"][-1]
+        self.assertEqual(done1.payload["user_message"], "第一轮原始消息")
+        self.assertEqual(done1.payload["text"], "收到第一句")
+        self.assertEqual(done1.payload["prefix_sha256"], ep1.sha256)
+        self.assertEqual(len(done_hook_events), 1)
+        self.assertEqual(done_hook_events[0].payload["user_message"], "第一轮原始消息")
+
+        # Second turn in same episode keeps identical L0 prefix SHA-256.
+        events2 = list(orch.send_message("第二轮原始消息"))
+        done2 = [e for e in events2 if e.kind == "done"][-1]
+        self.assertEqual(done1.payload["prefix_sha256"], done2.payload["prefix_sha256"])
+        self.assertEqual(engine.requests[0].system_prefix, engine.requests[1].system_prefix)
+        self.assertEqual(done2.payload["user_message"], "第二轮原始消息")
+
+    def test_archive_and_reset_emits_episode_archived_hook(self) -> None:
+        archived_payloads: list[dict] = []
+        self.kernel.hooks.on("episode_archived", lambda payload: archived_payloads.append(payload))
+
+        engine = MockEngine(scripted_replies=["好的，随时归档"])
+        orch = Orchestrator(
+            home=self.home,
+            store=self.store,
+            engine=engine,
+            kernel=self.kernel,
+        )
+
+        list(orch.send_message("测试快速归档钩子"))
+        ep_id = orch.active_prefix.episode_id
+        res = orch.archive_and_reset(summary="手动切段摘要")
+
+        self.assertEqual(res["status"], "archived")
+        self.assertEqual(len(archived_payloads), 1)
+        self.assertEqual(
+            archived_payloads[0],
+            {
+                "episode_id": ep_id,
+                "closed_episode_id": ep_id,
+                "turn_count": 2,
+                "summary": "手动切段摘要",
+            },
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

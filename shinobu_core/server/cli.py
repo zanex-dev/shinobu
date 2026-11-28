@@ -3251,6 +3251,7 @@ def main(
     raw_argv = list(argv) if argv is not None else sys.argv[1:]
     home_override = _preparse_home(raw_argv)
 
+    owns_kernel = kernel is None
     active_kernel = kernel
     if active_kernel is None:
         active_kernel = ShinobuKernel(home=resolve_home(home_override))
@@ -3258,15 +3259,19 @@ def main(
     elif home_override is not None:
         active_kernel.home = resolve_home(home_override)
 
-    parser = build_parser(active_kernel)
-    args = parser.parse_args(raw_argv)
+    try:
+        parser = build_parser(active_kernel)
+        args = parser.parse_args(raw_argv)
 
-    handler = getattr(args, "func", None)
-    if handler is None:
-        parser.print_help()
-        return 0
+        handler = getattr(args, "func", None)
+        if handler is None:
+            parser.print_help()
+            return 0
 
-    return _invoke_handler(handler, args, active_kernel)
+        return _invoke_handler(handler, args, active_kernel)
+    finally:
+        if owns_kernel:
+            active_kernel.close()
 
 
 __all__ = [
