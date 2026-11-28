@@ -2013,6 +2013,67 @@ class TestTelegramProactiveRelay(unittest.TestCase):
         self.assertEqual(res_retry, {"sent": True, "reason": "ok"})
         self.assertEqual(len(self.server.requests), 1)
 
+    def test_format_remind_local_time_naive_and_aware_iso_consistency(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        tz8 = timezone(timedelta(hours=8))
+        clock = [datetime(2026, 11, 29, 9, 0, 0, tzinfo=tz8).timestamp()]
+        bridge = self._make_bridge(clock_holder=clock, tz_offset_hours=8)
+
+        # Naive ISO must be interpreted in bridge local timezone (no +8h UTC shift)
+        self.assertEqual(
+            bridge._format_remind_local_time("2026-11-29T09:30:00"),
+            "2026-11-29 09:30",
+        )
+        # Aware UTC and non-UTC ISO timestamps still convert to local timezone
+        self.assertEqual(
+            bridge._format_remind_local_time("2026-11-29T01:30:00Z"),
+            "2026-11-29 09:30",
+        )
+        self.assertEqual(
+            bridge._format_remind_local_time("2026-11-29T01:30:00+00:00"),
+            "2026-11-29 09:30",
+        )
+        self.assertEqual(
+            bridge._format_remind_local_time("2026-11-29T10:30:00+09:00"),
+            "2026-11-29 09:30",
+        )
+
+        # Verify _format_remind_list renders naive local ISO without 8h drift
+        rendered = bridge._format_remind_list(
+            {
+                "ok": True,
+                "schedules": [
+                    {"id": 1, "trigger_at": "2026-11-29T09:30:00", "label": "喝水提醒"},
+                    {"id": 2, "trigger_at": "2026-11-29T01:30:00Z", "label": "早会提醒"},
+                ],
+            }
+        )
+        self.assertIn("2026-11-29 09:30", rendered)
+        self.assertNotIn("2026-11-29 17:30", rendered)
+        self.assertIn("喝水提醒", rendered)
+        self.assertIn("早会提醒", rendered)
+
+        # Negative timezone offset sanity check: naive timestamps follow store._is_due
+        # (interpreted in system local timezone) before formatting in self._tz.
+        bridge_neg = self._make_bridge(clock_holder=clock, tz_offset_hours=-5)
+        from datetime import datetime as _dt
+
+        expected_neg = (
+            _dt.fromisoformat("2026-11-29T09:30:00")
+            .astimezone()
+            .astimezone(bridge_neg._tz)
+            .strftime("%Y-%m-%d %H:%M")
+        )
+        self.assertEqual(
+            bridge_neg._format_remind_local_time("2026-11-29T09:30:00"),
+            expected_neg,
+        )
+        self.assertEqual(
+            bridge_neg._format_remind_local_time("2026-11-29T14:30:00Z"),
+            "2026-11-29 09:30",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

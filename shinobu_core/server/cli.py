@@ -592,9 +592,10 @@ def build_daemon(
 
         def _build_daily_briefing() -> str:
             snippet = ""
-            journals_dir = home / "memory" / "journals"
             try:
-                if journals_dir.is_dir():
+                for journals_dir in (home / "journals", home / "memory" / "journals"):
+                    if not journals_dir.is_dir():
+                        continue
                     journal_files = sorted(
                         (p for p in journals_dir.glob("*.md") if p.is_file()),
                         key=lambda p: p.name,
@@ -609,6 +610,8 @@ def build_daemon(
                         ]
                         if lines:
                             snippet = " ".join(lines[:2])[:160].strip()
+                    if snippet:
+                        break
             except Exception:
                 snippet = ""
             if not snippet:
@@ -694,6 +697,25 @@ def build_daemon(
         daemon_ref.append(daemon)
         if mcp_manager is not None:
             _bind_mcp_cleanup(daemon, store, mcp_manager)
+        _orig_daemon_stop = daemon.stop
+        _daemon_engine = orchestrator.engine
+        _engine_closed = False
+
+        def _stop_with_engine_cleanup(*stop_args: Any, **stop_kwargs: Any) -> Any:
+            nonlocal _engine_closed
+            try:
+                return _orig_daemon_stop(*stop_args, **stop_kwargs)
+            finally:
+                if not _engine_closed:
+                    _engine_closed = True
+                    close_fn = getattr(_daemon_engine, "close", None)
+                    if callable(close_fn):
+                        try:
+                            close_fn()
+                        except Exception:
+                            pass
+
+        daemon.stop = _stop_with_engine_cleanup  # type: ignore[method-assign]
     except Exception:
         if mcp_manager is not None:
             mcp_manager.close()
@@ -744,27 +766,36 @@ def _run_chat_turn(orchestrator: Orchestrator, text: str) -> str:
     return final_text
 
 
+def _safe_close_engine(engine: Any) -> None:
+    close_fn = getattr(engine, "close", None)
+    if callable(close_fn):
+        try:
+            close_fn()
+        except Exception:
+            pass
+
+
 def _cmd_chat(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
     home = kernel.home
     ensure_soul_files(home)
     db_path = db_path_for(home)
     engine_name = resolve_engine_name(getattr(args, "engine", None))
     engine = _build_engine(kernel, engine_name)
-
-    from shinobu_core.runtime.classifier import build_classifier_from_env
-
-    consolidator_engine = getattr(engine, "cloud_fallback", None) or engine
-    classifier = build_classifier_from_env(home, consolidator_engine)
-    raw_idle_archive = os.environ.get("SHINOBU_EPISODE_IDLE_ARCHIVE_SEC", "").strip()
+    mcp_manager = None
     try:
-        idle_archive_sec = float(raw_idle_archive) if raw_idle_archive else 1800.0
-    except ValueError:
-        idle_archive_sec = 1800.0
-    if idle_archive_sec < 0.0:
-        idle_archive_sec = 0.0
+        from shinobu_core.runtime.classifier import build_classifier_from_env
 
-    mcp_manager = _attach_mcp_manager(kernel)
-    try:
+        consolidator_engine = getattr(engine, "cloud_fallback", None) or engine
+        classifier = build_classifier_from_env(home, consolidator_engine)
+        raw_idle_archive = os.environ.get("SHINOBU_EPISODE_IDLE_ARCHIVE_SEC", "").strip()
+        try:
+            idle_archive_sec = float(raw_idle_archive) if raw_idle_archive else 1800.0
+        except ValueError:
+            idle_archive_sec = 1800.0
+        if idle_archive_sec < 0.0:
+            idle_archive_sec = 0.0
+
+        mcp_manager = _attach_mcp_manager(kernel)
         with MemoryStore(db_path) as store:
             orchestrator = Orchestrator(
                 home,
@@ -814,6 +845,7 @@ def _cmd_chat(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
     finally:
         if mcp_manager is not None:
             mcp_manager.close()
+        _safe_close_engine(engine)
     return 0
 
 
@@ -832,10 +864,13 @@ def _cmd_sleep(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
     engine = _build_engine(kernel, engine_name)
     date_str = getattr(args, "date", None)
 
-    with MemoryStore(db_path) as store:
-        orchestrator = Orchestrator(home, store, engine, kernel=kernel)
-        orchestrator.ensure_episode(active_ep)
-        result = orchestrator.sleep_and_consolidate(date_str=date_str)
+    try:
+        with MemoryStore(db_path) as store:
+            orchestrator = Orchestrator(home, store, engine, kernel=kernel)
+            orchestrator.ensure_episode(active_ep)
+            result = orchestrator.sleep_and_consolidate(date_str=date_str)
+    finally:
+        _safe_close_engine(engine)
 
     if getattr(args, "json", False):
         data = (
@@ -2589,7 +2624,7 @@ def collect_doctor_report(kernel: ShinobuKernel) -> dict[str, Any]:
         clf_enabled
         and (
             (clf_backend in ("auto", "api") and clf_api_configured and bool(clf_api_model))
-            or (clf_backend in ("auto", "agy") and sdk_available)
+            or (clf_backend in ("auto", "agy") and sdk_ready)
         )
     )
 
@@ -3286,3 +3321,7 @@ __all__ = [
     "resolve_engine_name",
     "resolve_home",
 ]
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

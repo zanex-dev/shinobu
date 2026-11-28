@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import math
 from pathlib import Path
 import re
 import subprocess
@@ -13,7 +14,35 @@ from shinobu_core.cloud.approval import ApprovalGate, CommandTier, classify_comm
 from shinobu_core.protocol.engine import ToolSpec
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
+_DRIVE_ABS_RE = re.compile(r"^[A-Za-z]:[\\/]")
+_DRIVE_REL_RE = re.compile(r"^[A-Za-z]:(?![\\/])[^\s:]*$")
+_WIN_PATH_REGEX_META_CHARS = frozenset("+*?[](){}|^$<>")
 _SHORT_WIN_FLAG_RE = re.compile(r"^/[A-Za-z0-9?]{1,2}$")
+
+
+def _is_win_unc_path(token: str) -> bool:
+    if not token.startswith("\\\\"):
+        return False
+    if len(token) == 2:
+        return True
+    if token[2] in (".", "?") or "\\" in token[2:] or "/" in token[2:]:
+        return True
+    return not any(ch in _WIN_PATH_REGEX_META_CHARS for ch in token)
+
+
+_PURE_REGEX_ESCAPE_RE = re.compile(
+    r"^(?:\\(?:[dDwWsSbBAZz](?:[+*?]|\{\d+(?:,\d*)?\})|[+*?\[\](){}|^$<>.]|<[A-Za-z0-9_.*+?^$-]+(?:\\>)?))+$"
+)
+
+
+def _is_win_root_relative_path(token: str) -> bool:
+    if token == "\\":
+        return True
+    if not token.startswith("\\") or token.startswith("\\\\"):
+        return False
+    if "/" in token or any(ch.isspace() for ch in token):
+        return True
+    return not bool(_PURE_REGEX_ESCAPE_RE.match(token))
 _READONLY_PATH_COMMANDS: frozenset[str] = frozenset({"cat", "head", "tail", "ls", "dir"})
 _PROTECTED_FILE_MARKERS: tuple[str, ...] = (
     ".allow_media",
@@ -81,14 +110,14 @@ class CloudSandboxTerminal:
         if approval_gate is None:
             raise ValueError("approval_gate must not be None")
         timeout = float(timeout_sec)
-        if timeout <= 0:
-            raise ValueError("timeout_sec must be greater than 0")
+        if not math.isfinite(timeout) or timeout <= 0:
+            raise ValueError("timeout_sec must be a finite number greater than 0")
         max_chars = int(max_output_chars)
         if max_chars <= 0:
             raise ValueError("max_output_chars must be greater than 0")
         apr_timeout = float(approval_timeout_sec)
-        if apr_timeout < 0:
-            raise ValueError("approval_timeout_sec must be >= 0")
+        if not math.isfinite(apr_timeout) or apr_timeout < 0:
+            raise ValueError("approval_timeout_sec must be a finite number >= 0")
 
         ws_path = Path(workspace_dir)
         if ws_path.exists() and not ws_path.is_dir():
@@ -122,11 +151,15 @@ class CloudSandboxTerminal:
             return anchor
         if raw == "~" or raw.startswith(("~/", "~\\")):
             raise SandboxPathError(f"home path expansion is forbidden outside sandbox: {raw}")
-        if _DRIVE_PREFIX_RE.match(raw) and not Path(raw).is_absolute():
+        if (_DRIVE_ABS_RE.match(raw) or _DRIVE_REL_RE.match(raw)) and not Path(raw).is_absolute():
             raise SandboxPathError(f"drive-relative path is forbidden: {raw}")
 
         candidate = Path(raw)
-        resolved = candidate.resolve() if candidate.is_absolute() else (anchor / candidate).resolve()
+        resolved = (
+            candidate.resolve(strict=False)
+            if candidate.is_absolute()
+            else (anchor / candidate).resolve(strict=False)
+        )
         if not resolved.is_relative_to(self.workspace_dir):
             raise SandboxPathError(f"path escapes sandbox workspace: {raw}")
         return resolved
@@ -134,6 +167,56 @@ class CloudSandboxTerminal:
     def _validate_argv_paths(self, argv: list[str], cwd: Path) -> None:
         prog = _normalize_prog_name(argv[0])
         is_readonly_file_cmd = prog in _READONLY_PATH_COMMANDS
+
+        def _check_resolved(path_str: str, raw_label: str, base: Path) -> Path:
+            resolved = self.resolve_path(path_str, base_dir=base)
+            rel_low = resolved.relative_to(self.workspace_dir).as_posix().lower()
+            if any(marker in rel_low for marker in _PROTECTED_FILE_MARKERS):
+                raise SandboxPathError(
+                    f"argument resolves to protected privacy path: {raw_label}"
+                )
+            return resolved
+
+        def _exists_or_symlink(path_obj: Path) -> bool:
+            try:
+                return path_obj.is_symlink() or path_obj.exists()
+            except OSError:
+                return False
+
+        effective_cwd = cwd
+        if prog == "git":
+            idx = 1
+            n = len(argv)
+            while idx < n:
+                tok = argv[idx]
+                if tok == "--":
+                    break
+                if tok == "-C":
+                    if idx + 1 < n:
+                        dir_raw = argv[idx + 1]
+                        dir_clean = dir_raw.strip().strip('"').strip("'")
+                        if dir_clean:
+                            effective_cwd = _check_resolved(dir_clean, dir_raw, effective_cwd)
+                    idx += 2
+                    continue
+                if tok.startswith("-C") and len(tok) > 2:
+                    dir_clean = tok[2:].strip().strip('"').strip("'")
+                    if dir_clean:
+                        effective_cwd = _check_resolved(dir_clean, tok, effective_cwd)
+                    idx += 1
+                    continue
+                if tok in {"--no-pager", "-P", "--paginate", "-p"}:
+                    idx += 1
+                    continue
+                if tok in {"-c", "--config-env", "--exec-path", "--git-dir", "--work-tree"}:
+                    idx += 2
+                    continue
+                if tok.startswith("-"):
+                    idx += 1
+                    continue
+                break
+
+        base_dirs = (effective_cwd,) if effective_cwd == cwd else (effective_cwd, cwd)
 
         for token in argv[1:]:
             if "\x00" in token:
@@ -158,23 +241,43 @@ class CloudSandboxTerminal:
                 # Check any parent traversal (`..`) segment.
                 parts = cleaned.replace("\\", "/").split("/")
                 if ".." in parts:
-                    self.resolve_path(cleaned, base_dir=cwd)
+                    _check_resolved(cleaned, raw, effective_cwd)
                     continue
 
-                # Check explicit drive-qualified or absolute filesystem paths.
-                if _DRIVE_PREFIX_RE.match(cleaned) or cleaned.startswith("\\\\"):
-                    self.resolve_path(cleaned, base_dir=cwd)
+                # Check explicit drive-qualified, UNC, or root-relative backslash paths.
+                if (
+                    _DRIVE_ABS_RE.match(cleaned)
+                    or _DRIVE_REL_RE.match(cleaned)
+                    or _is_win_unc_path(cleaned)
+                    or _is_win_root_relative_path(cleaned)
+                ):
+                    _check_resolved(cleaned, raw, effective_cwd)
+                    continue
+
+                if cleaned.startswith("\\") and not is_readonly_file_cmd:
                     continue
 
                 if cleaned.startswith("/") and not _SHORT_WIN_FLAG_RE.match(cleaned):
-                    self.resolve_path(cleaned, base_dir=cwd)
+                    _check_resolved(cleaned, raw, effective_cwd)
                     continue
 
-                # For L0 readonly file commands, also validate relative/symlink targets.
-                if is_readonly_file_cmd and raw is token:
-                    if cleaned.startswith("-") or _SHORT_WIN_FLAG_RE.match(cleaned):
-                        continue
-                    self.resolve_path(cleaned, base_dir=cwd)
+                if cleaned.startswith("-") or _SHORT_WIN_FLAG_RE.match(cleaned):
+                    continue
+
+                # For L0 readonly file commands, always validate relative/symlink targets
+                # (including `--opt=value` payloads).
+                if is_readonly_file_cmd:
+                    for base in base_dirs:
+                        _check_resolved(cleaned, raw, base)
+                    continue
+
+                # For all commands, validate any operand containing path separators
+                # (catches creating new files through symlinked parent directories) or
+                # any existing relative path / symlink target.
+                has_sep = "/" in cleaned or "\\" in cleaned
+                for base in base_dirs:
+                    if has_sep or _exists_or_symlink(base / cleaned):
+                        _check_resolved(cleaned, raw, base)
 
     def exec_command(
         self,
@@ -205,8 +308,8 @@ class CloudSandboxTerminal:
             }
 
         eff_timeout = self.timeout_sec if timeout_sec is None else float(timeout_sec)
-        if eff_timeout <= 0:
-            raise ValueError("timeout_sec must be greater than 0")
+        if not math.isfinite(eff_timeout) or eff_timeout <= 0:
+            raise ValueError("timeout_sec must be a finite number greater than 0")
 
         # 1. Enforce cwd confinement inside workspace_dir.
         try:

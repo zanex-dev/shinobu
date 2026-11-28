@@ -742,26 +742,39 @@ def build_classifier_from_env(
     # Resolve AGY channel config (tool-free, persistence-free AgySdkEngine).
     agy_engine: AgySdkEngine | None = None
     if backend_raw in ("auto", "agy"):
+        env_agy_key = (
+            os.environ.get("GEMINI_API_KEY", "").strip()
+            or os.environ.get("SHINOBU_API_KEY", "").strip()
+        )
         if isinstance(main_engine, AgySdkEngine):
-            agy_model = env_model if (env_model and backend_raw == "agy") else None
-            agy_engine = AgySdkEngine(
-                mode=main_engine.mode,
-                model=agy_model,
-                base_url=main_engine.base_url,
-                model_path=main_engine.model_path,
-                save_dir=None,
-                api_key=main_engine.api_key,
-                disable_builtin_tools=True,
-                app_data_dir=main_engine.app_data_dir,
-                session_map_path=None,
-                name="classifier_agy_sdk",
+            main_agy_ready = bool(
+                env_agy_key
+                or main_engine.mode != "gemini"
+                or main_engine.api_key
+                or main_engine.base_url
+                or main_engine.model_path
             )
-        elif _is_agy_sdk_available():
+            if main_agy_ready:
+                agy_model = env_model if (env_model and backend_raw == "agy") else None
+                agy_engine = AgySdkEngine(
+                    mode=main_engine.mode,
+                    model=agy_model,
+                    base_url=main_engine.base_url,
+                    model_path=main_engine.model_path,
+                    save_dir=None,
+                    api_key=main_engine.api_key or env_agy_key or None,
+                    disable_builtin_tools=True,
+                    app_data_dir=main_engine.app_data_dir,
+                    session_map_path=None,
+                    name="classifier_agy_sdk",
+                )
+        elif _is_agy_sdk_available() and env_agy_key:
             agy_model = env_model if (env_model and backend_raw == "agy") else None
             agy_engine = AgySdkEngine(
                 mode="gemini",
                 model=agy_model,
                 save_dir=None,
+                api_key=env_agy_key,
                 disable_builtin_tools=True,
                 app_data_dir=None,
                 session_map_path=None,

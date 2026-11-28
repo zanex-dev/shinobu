@@ -216,6 +216,203 @@ class TestTTSGatewayHTTPAndFallback(unittest.TestCase):
         self.assertEqual(recorded["auth"], "Bearer secret-gpu-token")
         self.assertEqual(recorded["body"], {"input": "Hello Shinobu", "voice": "shinobu"})
 
+    def _raw_http(
+        self,
+        port: int,
+        method: str,
+        path: str,
+        *,
+        headers: dict[str, str] | None = None,
+        body: bytes = b"",
+    ) -> tuple[int, dict[str, str], bytes]:
+        import http.client
+
+        conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+        try:
+            hdrs = dict(headers or {})
+            conn.putrequest(method, path, skip_host=("Host" in hdrs))
+            for k, v in hdrs.items():
+                conn.putheader(k, v)
+            if body and "Content-Length" not in hdrs:
+                conn.putheader("Content-Length", str(len(body)))
+            conn.endheaders()
+            if body:
+                conn.send(body)
+            resp = conn.getresponse()
+            raw = resp.read()
+            return resp.status, {k.lower(): v for k, v in resp.getheaders()}, raw
+        finally:
+            conn.close()
+
+    def test_host_header_and_cors_origin_restrictions(self) -> None:
+        # Non-loopback Host header is rejected with 403 (DNS rebinding protection)
+        status, _, _ = self._raw_http(
+            self.gw_port,
+            "GET",
+            "/health",
+            headers={"Host": "evil.example:18791"},
+        )
+        self.assertEqual(status, HTTPStatus.FORBIDDEN)
+
+        status, _, _ = self._raw_http(
+            self.gw_port,
+            "POST",
+            "/api/upstream",
+            headers={
+                "Host": "evil.example:18791",
+                "Content-Type": "application/json",
+            },
+            body=b'{"enabled": false}',
+        )
+        self.assertEqual(status, HTTPStatus.FORBIDDEN)
+
+        # No Origin -> never sends Access-Control-Allow-Origin: *
+        status, headers, _ = self._raw_http(self.gw_port, "GET", "/health")
+        self.assertEqual(status, HTTPStatus.OK)
+        self.assertNotIn("access-control-allow-origin", headers)
+
+        # Loopback Origin is echoed back with Vary: Origin
+        loopback_origin = "http://localhost:5173"
+        status, headers, _ = self._raw_http(
+            self.gw_port,
+            "OPTIONS",
+            "/api/upstream",
+            headers={"Origin": loopback_origin},
+        )
+        self.assertEqual(status, HTTPStatus.NO_CONTENT)
+        self.assertEqual(headers.get("access-control-allow-origin"), loopback_origin)
+        self.assertEqual(headers.get("vary"), "Origin")
+
+        # Non-loopback or null Origin is rejected on OPTIONS and POST /api/upstream
+        for bad_origin in ("https://evil.example", "null", "http://127.0.0.1@evil.example"):
+            with self.subTest(origin=bad_origin):
+                status, headers, _ = self._raw_http(
+                    self.gw_port,
+                    "POST",
+                    "/api/upstream",
+                    headers={
+                        "Origin": bad_origin,
+                        "Content-Type": "application/json",
+                    },
+                    body=b'{"enabled": false}',
+                )
+                self.assertEqual(status, HTTPStatus.FORBIDDEN)
+                self.assertNotIn("access-control-allow-origin", headers)
+
+    def test_upstream_post_requires_json_content_type_and_valid_url_scheme(self) -> None:
+        # Non-JSON Content-Type -> 415 Unsupported Media Type
+        status, _, _ = self._raw_http(
+            self.gw_port,
+            "POST",
+            "/api/upstream",
+            headers={"Content-Type": "text/plain"},
+            body=b'{"enabled": false}',
+        )
+        self.assertEqual(status, HTTPStatus.UNSUPPORTED_MEDIA_TYPE)
+
+        # Invalid URL schemes / missing hostname -> 400 Bad Request & ValueError
+        for bad_url in ("file:///etc/passwd", "gopher://127.0.0.1:6379", "ftp://example.com", "http://"):
+            with self.subTest(base_url=bad_url):
+                body = json.dumps({"enabled": True, "base_url": bad_url}).encode("utf-8")
+                status, _, _ = self._raw_http(
+                    self.gw_port,
+                    "POST",
+                    "/api/upstream",
+                    headers={"Content-Type": "application/json"},
+                    body=body,
+                )
+                self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+                with self.assertRaises(ValueError):
+                    tts_gateway.save_upstream_config(self.upstream_cfg_path, {"base_url": bad_url})
+                with self.assertRaises(ValueError):
+                    tts_gateway.forward_to_upstream(
+                        {"base_url": bad_url, "timeout_sec": 5.0},
+                        {"input": "hi"},
+                        "hi",
+                    )
+
+    def test_admin_token_enforced_when_configured(self) -> None:
+        auth_srv = tts_gateway.EdgeTTSServer(
+            ("127.0.0.1", 0),
+            upstream_path=self.upstream_cfg_path,
+            admin_token="secret-admin-token",
+        )
+        auth_port = auth_srv.server_address[1]
+        auth_thread = threading.Thread(target=auth_srv.serve_forever, daemon=True)
+        auth_thread.start()
+        try:
+            # Missing token -> 401
+            status, _, _ = self._raw_http(auth_port, "GET", "/api/upstream")
+            self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
+
+            # Wrong token -> 401
+            status, _, _ = self._raw_http(
+                auth_port,
+                "POST",
+                "/api/upstream",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer wrong-token",
+                },
+                body=b'{"enabled": false}',
+            )
+            self.assertEqual(status, HTTPStatus.UNAUTHORIZED)
+
+            # Valid Bearer token -> 200
+            status, _, _ = self._raw_http(
+                auth_port,
+                "POST",
+                "/api/upstream",
+                headers={
+                    "Content-Type": "application/json",
+                    "Authorization": "Bearer secret-admin-token",
+                },
+                body=b'{"enabled": false}',
+            )
+            self.assertEqual(status, HTTPStatus.OK)
+        finally:
+            auth_srv.shutdown()
+            auth_srv.server_close()
+
+    def test_body_size_limits_and_upstream_audio_oom_guard(self) -> None:
+        # Invalid or negative Content-Length -> 400
+        for bad_len in ("-1", "not-a-number"):
+            with self.subTest(content_length=bad_len):
+                status, _, _ = self._raw_http(
+                    self.gw_port,
+                    "POST",
+                    "/api/upstream",
+                    headers={
+                        "Content-Type": "application/json",
+                        "Content-Length": bad_len,
+                    },
+                )
+                self.assertEqual(status, HTTPStatus.BAD_REQUEST)
+
+        # Oversized request body (> 1 MiB) -> 413 without allocating full payload
+        status, _, _ = self._raw_http(
+            self.gw_port,
+            "POST",
+            "/api/upstream",
+            headers={
+                "Content-Type": "application/json",
+                "Content-Length": str(tts_gateway.MAX_JSON_BODY_BYTES + 1),
+            },
+        )
+        self.assertEqual(status, HTTPStatus.REQUEST_ENTITY_TOO_LARGE)
+
+        # Upstream audio response exceeding max_response_bytes raises RuntimeError
+        with self.assertRaises(RuntimeError):
+            tts_gateway.forward_to_upstream(
+                {
+                    "base_url": f"http://127.0.0.1:{self.upstream_port}",
+                    "timeout_sec": 5.0,
+                },
+                {"input": "Hello"},
+                "Hello",
+                max_response_bytes=8,
+            )
+
     def test_missing_edge_tts_returns_install_hint_on_fallback(self) -> None:
         # Upstream disabled -> direct local edge-tts path
         with mock.patch.dict(sys.modules, {"edge_tts": None}):

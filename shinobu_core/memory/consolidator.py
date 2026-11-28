@@ -18,6 +18,7 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -31,6 +32,7 @@ from shinobu_core.protocol.engine import EngineAdapter
 from shinobu_core.soul.loader import ensure_soul_files, normalize_markdown
 
 _VERSION_RE = re.compile(r"^MEMORY_v(\d+)\.md$")
+logger = logging.getLogger(__name__)
 
 _CONSOLIDATOR_SYSTEM_PROMPT = (
     "You are Shinobu's offline sleep-time memory consolidator.\n"
@@ -64,6 +66,7 @@ class ConsolidationResult:
     new_facts: list[dict[str, Any]]
     open_loops: list[dict[str, Any]]
     journal_path: Path
+    parse_failed: bool = False
 
 
 @dataclass(frozen=True)
@@ -321,11 +324,38 @@ def consolidate_episode(
     user_prompt = _build_user_prompt(ep_id, turns, existing_memory)
 
     raw_output = engine.complete_json(_CONSOLIDATOR_SYSTEM_PROMPT, user_prompt)
+    parse_failed = False
     if isinstance(raw_output, str):
-        parsed: dict[str, Any] = json.loads(raw_output)
+        try:
+            decoded = json.loads(raw_output)
+        except json.JSONDecodeError as exc:
+            parse_failed = True
+            logger.warning(
+                "Consolidator failed to parse JSON output for episode %s: %s (raw_len=%d)",
+                ep_id,
+                exc,
+                len(raw_output),
+            )
+            decoded = {}
+        if not parse_failed and not isinstance(decoded, dict):
+            parse_failed = True
+            logger.warning(
+                "Consolidator expected JSON object for episode %s, got %s",
+                ep_id,
+                type(decoded).__name__,
+            )
+            parsed: dict[str, Any] = {}
+        else:
+            parsed = decoded if isinstance(decoded, dict) else {}
     elif isinstance(raw_output, dict):
         parsed = dict(raw_output)
     else:
+        parse_failed = True
+        logger.warning(
+            "Consolidator expected JSON string or dict for episode %s, got %s",
+            ep_id,
+            type(raw_output).__name__,
+        )
         parsed = {}
 
     now_iso = _utc_now_iso()
@@ -384,8 +414,13 @@ def consolidate_episode(
         memory_entries=memory_entries,
     )
 
-    if close_episode:
+    if close_episode and not parse_failed:
         store.close_episode(ep_id, summary)
+    elif close_episode and parse_failed:
+        logger.warning(
+            "Skipping close_episode for %s because consolidator output failed to parse",
+            ep_id,
+        )
 
     return ConsolidationResult(
         episode_id=ep_id,
@@ -393,6 +428,7 @@ def consolidate_episode(
         new_facts=saved_facts,
         open_loops=saved_loops,
         journal_path=journal_path,
+        parse_failed=parse_failed,
     )
 
 

@@ -84,7 +84,7 @@ _PRIVACY_AND_AUTH_MARKERS: tuple[str, ...] = (
     "sudoers.d",
 )
 
-_SHELL_WRITE_OR_CHAIN_RE = re.compile(r"(?:>>?|\|\||&&|\||;|`|\$\(|\r|\n)")
+_SHELL_WRITE_OR_CHAIN_RE = re.compile(r"(?:>>?|<<?|[<>]\(|\|\||&&?|\||;|`|\$\(|\^[&|<>]|\r|\n)")
 
 _CRITICAL_DELETE_PATHS: frozenset[str] = frozenset(
     {
@@ -116,14 +116,80 @@ _CRITICAL_DELETE_PATHS: frozenset[str] = frozenset(
 _DRIVE_ROOT_RE = re.compile(r"^[a-z]:[\\/]*\*?$")
 _SYSTEM_WIN_PATH_RE = re.compile(r"^[a-z]:[\\/]windows(?:[\\/]system32)?[\\/]*$")
 
+_WIN_CRITICAL_TARGET_INLINE = (
+    r"(?:[a-z]:(?:[\\/]+(?:windows(?:[\\/]+system32)?[\\/]*)?(?:\*(?:\.\*)?)?|\*(?:\.\*)?)"
+    r"|%(?:systemroot|windir)%[\\/]*)"
+)
+_RM_CRITICAL_TARGET_INLINE = (
+    r"(?:"
+    r"/(?:\*)?"
+    r"|/(?:etc|usr|var|bin|sbin|boot|root|lib|lib64|sys|proc|dev)(?:/\*?)?"
+    r"|" + _WIN_CRITICAL_TARGET_INLINE +
+    r")"
+)
+_RM_INLINE_L2_RE = re.compile(
+    r'(?:^|[\s;|&`\'"(])rm(?:\.exe)?\s+'
+    r'(?=[^\n;&|`]*?(?:'
+    r'(?<=[\s"\'])-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)[a-z]*\b'
+    r'|(?<=[\s"\'])(?:-[a-z]*r[a-z]*|--recursive)\b[^\n;&|`]*?(?<=[\s"\'])(?:-[a-z]*f[a-z]*|--force)\b'
+    r'|(?<=[\s"\'])(?:-[a-z]*f[a-z]*|--force)\b[^\n;&|`]*?(?<=[\s"\'])(?:-[a-z]*r[a-z]*|--recursive)\b'
+    r'))'
+    r'[^\n;&|`]*?(?<=[\s"\'])' + _RM_CRITICAL_TARGET_INLINE + r'(?:["\'\s;|&)]|$)'
+)
+_WIN_REG_HIVE_INLINE = r"(?:hk(?:lm|cu|cr|u|cc):|hkey_|registry::)"
+
 _L2_INLINE_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
-    (re.compile(r"(?:^|[\s;|&`'(])sudo(?:\s|$)"), "privilege escalation via sudo is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])mkfs(?:\.\w+)?(?:\s|$)"), "filesystem formatting via mkfs is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])dd\s+"), "raw block device write via dd is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])(?:shutdown|reboot|poweroff|halt)(?:\s|$)"), "power control command is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])reg(?:\.exe)?\s+"), "registry modification via reg is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])net1?(?:\.exe)?\s+(?:user|localgroup|accounts)(?:\s|$)"), "account management via net is forbidden"),
-    (re.compile(r"(?:^|[\s;|&`'(])rm\s+[^\n]*-(?:[a-z]*r[a-z]*f|[a-z]*f[a-z]*r)\b[^\n]*\s+/(?:\*|\s|$)"), "destructive root deletion is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])sudo(?:\s|$|["\';|&)])'), "privilege escalation via sudo is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])(?:runas|pkexec|doas|gsudo)(?:\.exe)?(?:\s|$|["\';|&)])'), "privilege escalation command is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])mkfs(?:\.\w+)?(?:\s|$|["\';|&)])'), "filesystem formatting via mkfs is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])dd\s+'), "raw block device write via dd is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])(?:shutdown|reboot|poweroff|halt)(?:\.exe)?(?:\s|$|["\';|&)])'), "power control command is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])reg(?:\.exe)?\s+'), "registry modification via reg is forbidden"),
+    (re.compile(r'(?:^|[\s;|&`\'"(])regedit(?:\.exe)?(?:\s|$|["\';|&)])'), "registry modification via regedit is forbidden"),
+    (
+        re.compile(
+            r'(?:^|[\s;|&`\'"(])(?:set|remove|new|clear|rename)-itemproperty\b[^\n]*'
+            + _WIN_REG_HIVE_INLINE
+            + r"|"
+            + _WIN_REG_HIVE_INLINE
+            + r'[^\n]*(?:set|remove|new|clear|rename)-itemproperty\b'
+        ),
+        "registry modification via PowerShell ItemProperty cmdlet is forbidden",
+    ),
+    (
+        re.compile(
+            r'(?:^|[\s;|&`\'"(])(?:new|remove|clear)-item\b[^\n]*'
+            + _WIN_REG_HIVE_INLINE
+            + r"|"
+            + _WIN_REG_HIVE_INLINE
+            + r'[^\n]*(?:new|remove|clear)-item\b'
+        ),
+        "registry modification via PowerShell Item cmdlet is forbidden",
+    ),
+    (re.compile(r'(?:^|[\s;|&`\'"(])net1?(?:\.exe)?\s+(?:user|localgroup|accounts)(?:\s|$|["\';|&)])'), "account management via net is forbidden"),
+    (_RM_INLINE_L2_RE, "destructive root deletion is forbidden"),
+    (
+        re.compile(
+            r'(?:^|[\s;|&`\'"(])(?:rd|rmdir|del|erase)(?:\.exe)?\s+[^\n]*(?<=[\s/])/s(?=[\s/]|$)[^\n]*(?<=[\s"\'])'
+            + _WIN_CRITICAL_TARGET_INLINE
+            + r'(?:["\'\s;|&)]|$)'
+            + r'|(?:^|[\s;|&`\'"(])(?:rd|rmdir|del|erase)(?:\.exe)?\s+[^\n]*(?<=[\s"\'])'
+            + _WIN_CRITICAL_TARGET_INLINE
+            + r'["\']?[^\n]*(?<=[\s/])/s(?=[\s/]|$)'
+        ),
+        "destructive Windows recursive deletion is forbidden",
+    ),
+    (
+        re.compile(
+            r'(?:^|[\s;|&`\'"(])(?:remove-item|ri)\s+[^\n]*-(?:recurse|r)\b[^\n]*(?<=[\s"\'])'
+            + _WIN_CRITICAL_TARGET_INLINE
+            + r'(?:["\'\s;|&)]|$)'
+            + r'|(?:^|[\s;|&`\'"(])(?:remove-item|ri)\s+[^\n]*(?<=[\s"\'])'
+            + _WIN_CRITICAL_TARGET_INLINE
+            + r'["\']?[^\n]*-(?:recurse|r)\b'
+        ),
+        "destructive Windows recursive deletion is forbidden",
+    ),
     (re.compile(r":\(\)\s*\{\s*:\s*\|\s*:\s*&\s*\}\s*;"), "fork bomb pattern is forbidden"),
     (re.compile(r">\s*/dev/(?:sd[a-z]|nvme\d+n\d+|vd[a-z]|hd[a-z])"), "raw block device overwrite is forbidden"),
 )
@@ -181,20 +247,55 @@ def _is_rm_destructive(args: Sequence[str]) -> bool:
     return any(_is_critical_delete_target(target) for target in targets)
 
 
+_WIN_SWITCH_CLUSTER_RE = re.compile(r"^(?:[/-][a-z](?::[^/\\-]+)?)+$")
+_WIN_RECURSIVE_SWITCH_RE = re.compile(r"[/-]s(?=$|[/-])")
+
+_UNSAFE_GIT_TAIL_EXACT: frozenset[str] = frozenset(
+    {
+        "--output",
+        "--ext-diff",
+        "--textconv",
+        "--no-index",
+        "-O",
+        "--exec",
+    }
+)
+_UNSAFE_GIT_TAIL_PREFIXES: tuple[str, ...] = (
+    "--output=",
+    "--exec=",
+    "-O",
+)
+
+
 def _is_windows_destructive_delete(prog: str, args: Sequence[str]) -> bool:
-    low_args = [a.lower() for a in args]
+    low_args = [a.strip().lower() for a in args]
     recursive = False
     if prog in {"rd", "rmdir", "del", "erase"}:
-        recursive = any(a in {"/s", "-s"} for a in low_args)
-    elif prog in {"remove-item", "ri", "rm"}:
+        recursive = any(
+            bool(_WIN_SWITCH_CLUSTER_RE.match(a)) and bool(_WIN_RECURSIVE_SWITCH_RE.search(a))
+            for a in low_args
+        )
+        if not recursive:
+            return False
+        return any(
+            _is_critical_delete_target(orig)
+            for orig, low in zip(args, low_args)
+            if not _WIN_SWITCH_CLUSTER_RE.match(low)
+        )
+    if prog in {"remove-item", "ri", "rm"}:
         recursive = any(a in {"-recurse", "-r"} for a in low_args)
-    if not recursive:
-        return False
-    return any(_is_critical_delete_target(a) for a in args if not a.startswith(("/", "-")))
+        if not recursive:
+            return False
+        return any(
+            _is_critical_delete_target(orig)
+            for orig, low in zip(args, low_args)
+            if not low.startswith("-")
+        )
+    return False
 
 
 def _extract_git_subcommand(args: Sequence[str]) -> tuple[str | None, bool]:
-    """Return (subcommand, has_unsafe_global_option) for a git argv tail."""
+    """Return (subcommand, has_unsafe_option) for a git argv tail."""
     idx = 0
     n = len(args)
     while idx < n:
@@ -213,7 +314,13 @@ def _extract_git_subcommand(args: Sequence[str]) -> tuple[str | None, bool]:
             continue
         if tok.startswith("-"):
             return None, True
-        return tok.lower(), False
+        subcmd = tok.lower()
+        for tail_tok in args[idx + 1 :]:
+            if tail_tok == "--":
+                break
+            if tail_tok in _UNSAFE_GIT_TAIL_EXACT or tail_tok.startswith(_UNSAFE_GIT_TAIL_PREFIXES):
+                return subcmd, True
+        return subcmd, False
     return None, False
 
 

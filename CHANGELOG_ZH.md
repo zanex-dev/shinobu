@@ -6,6 +6,28 @@
 
 ---
 
+## [1.3.0] - 2026-11-29 — 三大微内核认知互通合体与红队对抗安全加固
+
+在严守**核心零第三方依赖（`dependencies = []`）**、**仓间零硬耦合**与 **100% 锁定 `L0` Prompt KV 缓存前缀**的前提下，正式打通 **忍野忍（`shinobu-core`）× 零时迷子（`reiji-maigo`）× 螺旋风琴（`rasen-fuukin`）** 之间的运行时隔离墙，并完成全栈安全边界与并发一致性加固。
+
+### 三大系统零耦合认知互通 (`Shinobu × Reiji-Maigo × Rasen-Fuukin`)
+- **`before_turn` 尾部零污染上下文合流（`shinobu_core/runtime/orchestrator.py`）**：
+  - 在同步与流式推理主循环打通 `before_turn` 钩子：零时迷子的双时态工作记忆召回与螺旋风琴的语境潜意识耳语统一在**消息序列尾部**按需注入，绝不触碰或击穿已冻结的 `L0` 系统提示词前缀。
+- **插件工具自动接管去重、归档唤醒与生命周期收敛（`shinobu_core/core/kernel.py`, `memory/consolidator.py`, `server/daemon.py`）**：
+  - 当外部认知双翼通过 `entry_points("shinobu.plugins")` 挂载时，自动对同名工具去重并平滑接管内置旧版记忆工具；
+  - 补齐 `episode_archived` 与 `episode_consolidated` 生命周期事件以自动唤醒后台子夜记忆制卡与前瞻意图同步，并新增 `ShinobuKernel.close()` 确保守护进程与 CLI 退出时全栈句柄干净回收。
+
+### 零信任沙箱、子进程与并发一致性加固
+- **云边审批铁闸与 Windows 根相对路径逃逸防御（`shinobu_core/cloud/approval.py`, `sandbox.py`, `edge_node.py`）**：
+  - 将 `<` / `<(...)` / `>(...)` 进程替换与输入重定向移出 `L0` 免审白名单，在 `L2` 硬拦截内联拆分参数 `rm` 与关键系统根目录破坏指令；收紧 `_is_win_root_relative_path` 阻断含括号/空格的 Windows 根相对路径逃逸（同时保留正则词边界转义兼容）；对全部超时与非法 `reasoning_effort` 参数实施 `math.isfinite()` 与 `HTTP 400` 强校验。
+- **阻断 `CWD` 同名二进制劫持、Bearer 脱敏与 MCP 断线重连（`shinobu_core/mcp/client.py`, `mcp/community.py`）**：
+  - 全面采用 `_which_without_cwd` 阻断 Windows/POSIX 当前工作目录同名二进制劫持；对 `register_shinobu_onto_agy()` 返回字典中的令牌脱敏为 `Authorization: Bearer ***`；配置落盘升级为同目录唯一临时文件 `os.replace` 原子替换；加固 `McpStdioClient` 断线自动重连、持锁关闭 `stdin` 与异常响应 ID 过滤。
+- **节点单调时钟、私网 TTS 网关与 SSE 尾帧完整性（`cloud/registry.py`, `tts_router.py`, `tts_gateway.py`, `telegram_bridge.py`, `ui/web_console.py`, `ui/client.py`, `runtime/state_machine.py`）**：
+  - 修复 `WorkerRecord` URL 协议与 `NaN/Inf` 校验及单调时钟统一注册防节点永生；`tts_router.py` 转发凭据前双重校验 `http/https`；`EdgeTTSHandler` 同步放行已绑定私网 `bind_host` 并改为原子写配置；加固 Telegram 回调容错、流式 `GeneratorExit` 状态机复归 `idle` 及 Web/客户端 SSE 正常 EOF 尾帧无损刷出。
+- **双模验证**：裸核模式（`SHINOBU_DISABLE_PLUGINS=1`）与全插件挂载模式单测及双门禁扩容至 **`412/412` 全绿通过**。
+
+---
+
 ## [1.2.0] - 2026-11-26
 
 在保持核心零第三方依赖（`dependencies = []`）的前提下，引入双通道自适应思考深度分类器与窗口单向棘轮、30 分钟无活跃零 Token 自动归档、原生 `agy_cli` 隔离与权限增强，以及云边协同与跨平台 CI 稳定性打磨。

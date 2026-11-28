@@ -156,7 +156,10 @@ class PetStateMachine:
                 if touch_activity is not None
                 else (
                     next_state in _ACTIVE_STATES
-                    or (next_state == "idle" and prev_state in _ACTIVE_STATES)
+                    or (
+                        next_state == "idle"
+                        and (prev_state in _ACTIVE_STATES or prev_state in ("donut", "sleepy"))
+                    )
                 )
             )
             if should_touch:

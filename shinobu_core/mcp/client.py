@@ -111,18 +111,73 @@ def _sanitize_name_part(raw: str) -> str:
     return cleaned or "unnamed"
 
 
+def _has_explicit_path(raw: str) -> bool:
+    drive, _ = os.path.splitdrive(raw)
+    if drive:
+        return True
+    return ("/" in raw) or ("\\" in raw) or (os.sep in raw) or (bool(os.altsep) and os.altsep in raw)
+
+
+def _which_without_cwd(raw: str) -> str | None:
+    found = shutil.which(raw)
+    if not found:
+        return None
+    try:
+        cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
+        found_parent_norm = os.path.normcase(str(Path(found).resolve().parent))
+    except OSError:
+        return found
+    if found_parent_norm != cwd_norm:
+        return found
+
+    effective_path = os.environ.get("PATH", "")
+    explicit_dirs: list[str] = []
+    cwd_explicitly_in_path = False
+    for entry in effective_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", "./", ".\\", os.curdir):
+            continue
+        explicit_dirs.append(cleaned)
+        try:
+            p = Path(cleaned)
+            if p.is_absolute() and os.path.normcase(str(p.resolve())) == cwd_norm:
+                cwd_explicitly_in_path = True
+        except OSError:
+            pass
+
+    if not explicit_dirs:
+        return None
+
+    for entry in explicit_dirs:
+        candidate = shutil.which(os.path.join(entry, raw))
+        if not candidate:
+            continue
+        try:
+            cand_parent_norm = os.path.normcase(str(Path(candidate).resolve().parent))
+            if cand_parent_norm == cwd_norm and not cwd_explicitly_in_path:
+                continue
+        except OSError:
+            pass
+        return candidate
+    return None
+
+
 def _resolve_command(command: str) -> str:
     """Resolve an executable safely via `shutil.which` without ever using a shell."""
     if not isinstance(command, str) or not command.strip():
         raise McpClientError("MCP server command must be a non-empty string")
     raw = command.strip()
 
-    # Check direct path first when explicit path or file exists (e.g. sys.executable).
-    candidate = Path(raw)
-    if candidate.is_file():
-        return str(candidate)
+    if _has_explicit_path(raw):
+        candidate = Path(raw)
+        if candidate.is_file():
+            return str(candidate)
+        resolved_explicit = shutil.which(raw)
+        if resolved_explicit:
+            return resolved_explicit
+        raise McpClientError(f"MCP server command not found: {raw!r}")
 
-    resolved = shutil.which(raw)
+    resolved = _which_without_cwd(raw)
     if resolved:
         return resolved
 
@@ -246,6 +301,9 @@ class McpStdioClient:
                 if msg_id is None:
                     # Server-to-client notification; ignore cleanly.
                     continue
+                if isinstance(msg_id, bool) or not isinstance(msg_id, (int, str)):
+                    # Ignore malformed/unhashable JSON-RPC ids without crashing the reader thread.
+                    continue
 
                 with self._pending_lock:
                     waiter = self._pending.pop(msg_id, None)
@@ -293,10 +351,12 @@ class McpStdioClient:
             "utf-8"
         )
         with self._write_lock:
+            if self._closed or self._proc is not proc or proc.stdin is None:
+                raise McpClientError(f"MCP server {self.config.name!r} is not connected")
             try:
                 proc.stdin.write(raw)
                 proc.stdin.flush()
-            except OSError as exc:
+            except (OSError, ValueError) as exc:
                 raise McpClientError(
                     f"Failed writing to MCP server {self.config.name!r}: {exc}"
                 ) from exc
@@ -382,11 +442,13 @@ class McpStdioClient:
 
     def connect(self, *, timeout: float | None = None) -> dict[str, Any]:
         """Spawn the configured stdio subprocess and perform MCP `initialize` handshake."""
-        if self._proc is not None and not self._closed:
+        if self.is_alive:
             return {
                 "protocolVersion": self.protocol_version,
                 "serverInfo": dict(self.server_info),
             }
+        if self._proc is not None:
+            self.close()
 
         resolved = _resolve_command(self.config.command)
         cmd = [resolved, *self.config.args]
@@ -522,11 +584,12 @@ class McpStdioClient:
         proc = self._proc
         self._proc = None
         if proc is not None:
-            if proc.stdin is not None:
-                try:
-                    proc.stdin.close()
-                except OSError:
-                    pass
+            with self._write_lock:
+                if proc.stdin is not None:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
 
             if proc.poll() is None:
                 try:

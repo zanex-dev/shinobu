@@ -730,6 +730,194 @@ class TestCloudSandboxTerminal(unittest.TestCase):
         self.assertFalse(priv_payload["ok"])
         self.assertEqual(priv_payload["status"], "forbidden")
 
+    def test_round2_approval_bypass_hardening(self) -> None:
+        from shinobu_core.cloud.approval import CommandTier, classify_command
+
+        for argv in (
+            ["rd", "/s/q", "C:\\"],
+            ["rd", "/q/s", "C:\\"],
+            ["rmdir", "/s/q", "/"],
+            ["del", "/s/q", "\\"],
+            ["del", "/f/s/q", "/*"],
+            ["erase", "/S/Q", "C:\\Windows\\System32"],
+            ["Remove-Item", "-Recurse", "/"],
+            ["rm", "-r", "/etc"],
+        ):
+            tier, _ = classify_command(argv)
+            self.assertEqual(tier, CommandTier.L2_FORBIDDEN, msg=f"expected L2 for {argv}")
+
+        # Non-critical target remains L1 approval (no false positive).
+        tier_safe_del, _ = classify_command(["rd", "/s/q", "./temp_cache"])
+        self.assertEqual(tier_safe_del, CommandTier.L1_APPROVAL)
+
+        # Dangerous git diff/log tail options must downgrade from L0 to L1.
+        for argv in (
+            ["git", "diff", "--output=pwn.txt"],
+            ["git", "diff", "--output", "pwn.txt"],
+            ["git", "log", "--output=out.txt"],
+            ["git", "diff", "--ext-diff"],
+            ["git", "diff", "--textconv"],
+            ["git", "diff", "--no-index", "a.txt", "b.txt"],
+            ["git", "diff", "-O", "orderfile"],
+            ["git", "diff", "-Oorderfile"],
+            ["git", "log", "--exec=whoami"],
+        ):
+            tier, _ = classify_command(argv)
+            self.assertEqual(tier, CommandTier.L1_APPROVAL, msg=f"expected L1 for {argv}")
+
+        # Safe readonly git commands remain L0.
+        for argv in (
+            ["git", "status"],
+            ["git", "diff", "HEAD~1", "--stat"],
+            ["git", "log", "-n", "5", "--oneline"],
+        ):
+            tier, _ = classify_command(argv)
+            self.assertEqual(tier, CommandTier.L0_READONLY, msg=f"expected L0 for {argv}")
+
+    def test_round2_sandbox_path_git_c_and_symlink_hardening(self) -> None:
+        gate = ApprovalGate()
+        sandbox = CloudSandboxTerminal(self.workspace, gate)
+
+        # Single-backslash root-relative paths must be denied.
+        for argv in (
+            ["cat", r"\Windows\System32\drivers\etc\hosts"],
+            ["git", "diff", r"\Windows\System32\drivers\etc\hosts"],
+            ["git", "-C", r"\Windows", "status"],
+        ):
+            res = sandbox.exec_command(argv)
+            self.assertFalse(res["ok"], msg=f"expected denied for {argv}")
+            self.assertEqual(res["status"], "path_denied", msg=f"expected path_denied for {argv}")
+
+        # git -C escape targets (separate or joined) must be denied.
+        for argv in (
+            ["git", "-C", "../outside", "status"],
+            ["git", "-C../outside", "status"],
+            ["git", "--no-pager", "-C", "../outside", "log"],
+        ):
+            res = sandbox.exec_command(argv)
+            self.assertFalse(res["ok"], msg=f"expected denied for {argv}")
+            self.assertEqual(res["status"], "path_denied", msg=f"expected path_denied for {argv}")
+
+        # Symlink (or resolved relative path) hitting protected privacy markers must be denied.
+        protected_file = self.workspace / ".allow_media"
+        protected_file.write_text("secret", encoding="utf-8")
+        alias_path = self.workspace / "benign_alias.txt"
+        symlink_created = False
+        try:
+            alias_path.symlink_to(protected_file)
+            symlink_created = True
+        except OSError:
+            alias_path.write_text("placeholder", encoding="utf-8")
+
+        if symlink_created:
+            for argv in (
+                ["cat", "benign_alias.txt"],
+                ["git", "diff", "benign_alias.txt"],
+            ):
+                res = sandbox.exec_command(argv)
+                self.assertFalse(res["ok"], msg=f"expected symlink denied for {argv}")
+                self.assertEqual(res["status"], "path_denied")
+        else:
+            # Deterministic fallback when OS disallows unprivileged symlink creation.
+            orig_resolve = sandbox.resolve_path
+
+            def _fake_resolve(target=None, *, base_dir=None):
+                if str(target).strip() == "benign_alias.txt":
+                    return protected_file.resolve()
+                return orig_resolve(target, base_dir=base_dir)
+
+            with mock.patch.object(sandbox, "resolve_path", side_effect=_fake_resolve):
+                for argv in (
+                    ["cat", "benign_alias.txt"],
+                    ["git", "diff", "benign_alias.txt"],
+                ):
+                    res = sandbox.exec_command(argv)
+                    self.assertFalse(res["ok"], msg=f"expected resolved privacy path denied for {argv}")
+                    self.assertEqual(res["status"], "path_denied")
+
+        # git -C resolving to protected directory or outside workspace is denied.
+        sub_dir = self.workspace / "sub_repo"
+        sub_dir.mkdir(exist_ok=True)
+        orig_resolve2 = sandbox.resolve_path
+
+        def _fake_resolve_escape(target=None, *, base_dir=None):
+            if str(target).strip() == "sub_repo":
+                raise SandboxPathError("simulated symlink escape")
+            return orig_resolve2(target, base_dir=base_dir)
+
+        with mock.patch.object(sandbox, "resolve_path", side_effect=_fake_resolve_escape):
+            res_git_c = sandbox.exec_command(["git", "-C", "sub_repo", "status"])
+            self.assertFalse(res_git_c["ok"])
+            self.assertEqual(res_git_c["status"], "path_denied")
+
+    def test_round3_symlink_new_file_and_opt_value_hardening(self) -> None:
+        import os
+        import subprocess
+
+        gate = ApprovalGate()
+        sandbox = CloudSandboxTerminal(self.workspace, gate)
+
+        with tempfile.TemporaryDirectory() as outside_tmp:
+            outside_dir = Path(outside_tmp).resolve()
+            escape_link = self.workspace / "escape_link"
+            real_link_created = False
+            try:
+                escape_link.symlink_to(outside_dir, target_is_directory=True)
+                real_link_created = True
+            except OSError:
+                if os.name == "nt":
+                    proc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(escape_link), str(outside_dir)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    real_link_created = proc.returncode == 0 and escape_link.exists()
+
+            def _run_denied_cases() -> None:
+                denied_argvs = [
+                    # Creating a non-existent file through a symlinked directory
+                    ["touch", "escape_link/new_created.txt"],
+                    ["cp", "hello.txt", "escape_link/copied_new.txt"],
+                    ["cat", "escape_link/new_or_secret.txt"],
+                    # `--opt=link/file` payloads (no longer skipped by `raw is token`)
+                    ["git", "diff", "--output=escape_link/new_diff.txt"],
+                    ["cat", "--file=escape_link/secret.txt"],
+                    ["grep", "--exclude-from=escape_link/new.txt", "pat", "hello.txt"],
+                    # Windows root-relative & drive-relative via `--opt=...`
+                    ["git", "diff", r"--output=\Windows\System32\pwn.txt"],
+                    ["git", "diff", r"--output=C:Windows\System32\pwn.txt"],
+                ]
+                for argv in denied_argvs:
+                    res = sandbox.exec_command(argv)
+                    self.assertFalse(res["ok"], msg=f"expected denied for {argv}")
+                    self.assertEqual(res["status"], "path_denied", msg=f"expected path_denied for {argv}")
+
+                # Benign flags and in-sandbox relative paths must not be false-positived.
+                sandbox._validate_argv_paths(["ls", "-la", "--color=auto"], self.workspace)
+                sandbox._validate_argv_paths(["git", "diff", "--stat", "sub/new_file.txt"], self.workspace)
+
+            if real_link_created:
+                try:
+                    _run_denied_cases()
+                finally:
+                    if escape_link.is_symlink() or escape_link.exists():
+                        try:
+                            escape_link.unlink()
+                        except OSError:
+                            escape_link.rmdir()
+            else:
+                orig_resolve = sandbox.resolve_path
+
+                def _fake_resolve(target=None, *, base_dir=None):
+                    raw_s = str(target or "").replace("\\", "/")
+                    if raw_s == "escape_link" or raw_s.startswith("escape_link/"):
+                        raise SandboxPathError(f"simulated symlink escape: {target}")
+                    return orig_resolve(target, base_dir=base_dir)
+
+                with mock.patch.object(sandbox, "resolve_path", side_effect=_fake_resolve):
+                    _run_denied_cases()
+
 
 if __name__ == "__main__":
     unittest.main()

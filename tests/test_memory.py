@@ -412,6 +412,74 @@ class TestMemoryCompaction(unittest.TestCase):
         self.assertEqual(memory_path.read_text(encoding="utf-8"), original_memory)
         self.assertFalse((self.home / "_versions").exists())
 
+    def test_timemap_is_due_mixed_naive_and_aware_timestamps(self) -> None:
+        from datetime import datetime, timedelta, timezone
+        from shinobu_core.memory.store import _is_due
+
+        local_tz = datetime.now().astimezone().tzinfo
+        assert local_tz is not None
+
+        # Local 10:05 vs naive local 10:00 (already due by 5 minutes)
+        local_now = datetime(2026, 11, 29, 10, 5, 0, tzinfo=local_tz)
+        now_utc = local_now.astimezone(timezone.utc).isoformat()
+        now_minus5 = local_now.astimezone(timezone(timedelta(hours=-5))).isoformat()
+
+        self.assertTrue(_is_due("2026-11-29T10:00:00", now_utc))
+        self.assertTrue(_is_due("2026-11-29T10:00:00", now_minus5))
+        self.assertFalse(_is_due("2026-11-29T10:10:00", now_utc))
+        self.assertFalse(_is_due("2026-11-29T10:10:00", now_minus5))
+
+        # Reverse direction: aware trigger_at vs naive local now_iso
+        trigger_local_1000 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=local_tz)
+        trigger_utc_z = trigger_local_1000.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        self.assertTrue(_is_due(trigger_utc_z, "2026-11-29T10:05:00"))
+        self.assertFalse(_is_due(trigger_utc_z, "2026-11-29T09:55:00"))
+
+        # Same naive or same aware keeps exact comparison behavior
+        self.assertTrue(_is_due("2026-11-29T10:00:00", "2026-11-29T10:05:00"))
+        self.assertFalse(_is_due("2026-11-29T10:05:00", "2026-11-29T10:00:00"))
+        self.assertTrue(_is_due("2026-11-29T10:00:00+08:00", "2026-11-29T02:05:00Z"))
+        self.assertFalse(_is_due("2026-11-29T10:00:00+08:00", "2026-11-29T01:55:00Z"))
+
+    def test_consolidate_episode_handles_malformed_and_non_dict_str_json(self) -> None:
+        from shinobu_core.memory.consolidator import consolidate_episode
+
+        class _RawStrEngine:
+            def __init__(self, payload: str) -> None:
+                self._payload = payload
+
+            def complete_json(self, system_prompt: str, user_prompt: str) -> str:
+                return self._payload
+
+        bad_payloads = [
+            "{broken json",
+            '["not", "a", "dict"]',
+            '"just a string"',
+            "null",
+        ]
+        for idx, raw_payload in enumerate(bad_payloads, start=1):
+            ep_id = f"ep-bad-json-{idx}"
+            self.store.create_or_get_active_episode(ep_id, "L0 PREFIX", f"sha-{idx}")
+            self.store.append_turn(ep_id, "user", f"测试坏 JSON 兜底内容 #{idx}")
+
+            res = consolidate_episode(
+                home=self.home,
+                store=self.store,
+                engine=_RawStrEngine(raw_payload),
+                episode_id=ep_id,
+                date_str="2026-11-29",
+            )
+            self.assertTrue(res.parse_failed)
+            self.assertTrue(res.summary.strip())
+            self.assertIn(f"测试坏 JSON 兜底内容 #{idx}", res.summary)
+            ep_row = self.store.get_episode(ep_id)
+            self.assertIsNotNone(ep_row)
+            assert ep_row is not None
+            self.assertEqual(ep_row["status"], "active")
+            self.assertIsNone(ep_row.get("closed_at"))
+
+        self.assertEqual(self.store.list_facts(limit=50), [])
+
 
 if __name__ == "__main__":
     unittest.main()

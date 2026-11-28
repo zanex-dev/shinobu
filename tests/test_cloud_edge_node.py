@@ -1617,5 +1617,166 @@ class TestEdgePresenceSensorAndEvaluator(unittest.TestCase):
                 self.assertEqual(built_empty.reasoning_effort, "")
 
 
+class TestEdgeNodeRound3SecurityHardening(unittest.TestCase):
+    def test_validate_argv_paths_blocks_windows_relative_and_symlink_escapes(self) -> None:
+        import os
+        import subprocess
+        from unittest import mock
+
+        from shinobu_core.cloud.edge_node import _validate_argv_paths
+
+        with tempfile.TemporaryDirectory() as ws_tmp, tempfile.TemporaryDirectory() as outside_tmp:
+            ws = Path(ws_tmp).resolve()
+            outside = Path(outside_tmp).resolve()
+            roots = [ws]
+
+            # Windows root-relative (`\...`) and drive-relative (`C:...`) paths must be denied.
+            for argv in (
+                ["cat", r"\Windows\System32"],
+                ["cat", r"\Windows\System32\drivers\etc\hosts"],
+                ["git", "diff", r"--output=\Windows\System32\pwn.txt"],
+                ["cat", r"C:Windows\System32\drivers\etc\hosts"],
+                ["cat", r"c:secret.txt"],
+                ["git", "diff", r"--output=C:Windows\win.ini"],
+            ):
+                err = _validate_argv_paths(argv, ws, roots)
+                self.assertIsNotNone(err, msg=f"expected rejection for {argv}")
+
+            # Benign in-root absolute/relative paths and ordinary flags remain allowed.
+            self.assertIsNone(_validate_argv_paths(["ls", "-la", "--color=auto"], ws, roots))
+            self.assertIsNone(_validate_argv_paths(["cat", "sub/new_file.txt"], ws, roots))
+            self.assertIsNone(_validate_argv_paths(["cat", str(ws / "sub" / "ok.txt")], ws, roots))
+            self.assertIsNone(_validate_argv_paths(["echo", "::1"], ws, roots))
+
+            # Relative symlink (direct, new-file-via-symlink-dir, and `--opt=link/file`) must be denied.
+            escape_link = ws / "escape_link"
+            real_link_created = False
+            try:
+                escape_link.symlink_to(outside, target_is_directory=True)
+                real_link_created = True
+            except OSError:
+                if os.name == "nt":
+                    proc = subprocess.run(
+                        ["cmd", "/c", "mklink", "/J", str(escape_link), str(outside)],
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    real_link_created = proc.returncode == 0 and escape_link.exists()
+
+            symlink_argvs = (
+                ["cat", "escape_link"],
+                ["touch", "escape_link/new_file.txt"],
+                ["git", "diff", "--output=escape_link/new_diff.txt"],
+            )
+            if real_link_created:
+                try:
+                    for argv in symlink_argvs:
+                        err = _validate_argv_paths(argv, ws, roots)
+                        self.assertIsNotNone(err, msg=f"expected symlink escape denied for {argv}")
+                finally:
+                    if escape_link.is_symlink() or escape_link.exists():
+                        try:
+                            escape_link.unlink()
+                        except OSError:
+                            escape_link.rmdir()
+            else:
+                orig_resolve = Path.resolve
+
+                def _fake_resolve(path_self: Path, strict: bool = False) -> Path:
+                    parts = path_self.parts
+                    if "escape_link" in parts:
+                        idx = parts.index("escape_link")
+                        return outside.joinpath(*parts[idx + 1 :])
+                    return orig_resolve(path_self, strict=strict)
+
+                with (
+                    mock.patch("shinobu_core.cloud.edge_node._is_symlink_or_has_symlink_ancestor", return_value=True),
+                    mock.patch.object(Path, "resolve", _fake_resolve),
+                ):
+                    for argv in symlink_argvs:
+                        err = _validate_argv_paths(argv, ws, roots)
+                        self.assertIsNotNone(err, msg=f"expected simulated symlink escape denied for {argv}")
+
+    def test_http11_keep_alive_401_and_413_close_connection_no_desync(self) -> None:
+        import socket
+
+        def _recv_until_eof(sock: socket.socket) -> bytes:
+            chunks: list[bytes] = []
+            while True:
+                try:
+                    data = sock.recv(4096)
+                except ConnectionResetError:
+                    break
+                if not data:
+                    break
+                chunks.append(data)
+            return b"".join(chunks)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            server = EdgeNodeServer(
+                None,
+                node_token="edge-valid-tok",
+                allowed_roots=[Path(tmp)],
+                port=0,
+                max_body_bytes=64,
+            )
+            with server:
+                port = server.port
+                smuggled = (
+                    b"GET /node/health HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Authorization: Bearer edge-valid-tok\r\n"
+                    b"\r\n"
+                )
+
+                # Case 1: 401 unauthorized with unread body on HTTP/1.1 keep-alive closes connection immediately.
+                req_401 = (
+                    b"POST /node/exec HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Authorization: Bearer wrong-token\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {len(smuggled)}\r\n\r\n".encode("ascii")
+                    + smuggled
+                )
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                    sock.sendall(req_401)
+                    raw_resp = _recv_until_eof(sock)
+
+                self.assertEqual(raw_resp.count(b"HTTP/1.1 "), 1, msg=f"desync detected in 401 response: {raw_resp!r}")
+                header_block, _, body_bytes = raw_resp.partition(b"\r\n\r\n")
+                header_text = header_block.decode("iso-8859-1")
+                self.assertTrue(header_text.startswith("HTTP/1.1 401 "), msg=header_text)
+                self.assertIn("connection: close", header_text.lower())
+                self.assertEqual(json.loads(body_bytes.decode("utf-8"))["ok"], False)
+
+                # Case 2: 413 oversized Content-Length with unread body on HTTP/1.1 keep-alive closes connection.
+                oversized_declared_len = max(server.max_body_bytes + 64, len(smuggled) + 64)
+                req_413 = (
+                    b"POST /node/exec HTTP/1.1\r\n"
+                    b"Host: 127.0.0.1\r\n"
+                    b"Connection: keep-alive\r\n"
+                    b"Authorization: Bearer edge-valid-tok\r\n"
+                    b"Content-Type: application/json\r\n"
+                    + f"Content-Length: {oversized_declared_len}\r\n\r\n".encode("ascii")
+                    + smuggled
+                )
+                with socket.create_connection(("127.0.0.1", port), timeout=5.0) as sock:
+                    sock.sendall(req_413)
+                    raw_resp_413 = _recv_until_eof(sock)
+
+                self.assertEqual(
+                    raw_resp_413.count(b"HTTP/1.1 "),
+                    1,
+                    msg=f"desync detected in 413 response: {raw_resp_413!r}",
+                )
+                header_block_413, _, body_bytes_413 = raw_resp_413.partition(b"\r\n\r\n")
+                header_text_413 = header_block_413.decode("iso-8859-1")
+                self.assertTrue(header_text_413.startswith("HTTP/1.1 413 "), msg=header_text_413)
+                self.assertIn("connection: close", header_text_413.lower())
+                self.assertEqual(json.loads(body_bytes_413.decode("utf-8"))["ok"], False)
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -2579,5 +2579,116 @@ class TestCloudSyncAndMemoryDelete(unittest.TestCase):
             daemon.stop()
 
 
+class TestDaemonEpisodesNewArchiveEvent(unittest.TestCase):
+    def test_episodes_new_publishes_archived_episode_id_and_legacy_fallback(self) -> None:
+        from unittest import mock
+        from shinobu_core.ui.client import DaemonClient
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = Path(tmpdir) / "shinobu_home"
+            home.mkdir(parents=True, exist_ok=True)
+            store = MemoryStore(home / "memory.sqlite")
+            try:
+                engine = _StubEngine()
+                orch = Orchestrator(home=home, store=store, engine=engine)
+                sm = PetStateMachine()
+
+                # Start an active episode so archive_and_reset closes a real episode_id
+                list(orch.send_message("归档事件回归测试"))
+                prev_ep_id = orch.active_episode_id
+                self.assertTrue(prev_ep_id)
+
+                daemon = DaemonServer(orch, sm, host="127.0.0.1", port=0, sse_keepalive_sec=0.3)
+                daemon.start(start_heartbeat=False)
+                stop_event = threading.Event()
+                connected = threading.Event()
+                received: list[Event] = []
+                client = DaemonClient(daemon.url, daemon.token)
+
+                def _reader() -> None:
+                    for ev in client.iter_events(
+                        stop_event,
+                        initial_backoff=0.05,
+                        poll_interval=0.05,
+                        on_connect=connected.set,
+                    ):
+                        received.append(ev)
+
+                t = threading.Thread(target=_reader, daemon=True)
+                t.start()
+                try:
+                    self.assertTrue(connected.wait(timeout=3.0))
+
+                    # 1) Real Orchestrator.archive_and_reset returns closed_episode_id
+                    code1, resp1 = _http_json(
+                        f"{daemon.url}/api/episodes/new",
+                        method="POST",
+                        token=daemon.token,
+                        body={"summary": "手动归档"},
+                    )
+                    self.assertEqual(code1, 200, f"POST /api/episodes/new failed: {resp1}")
+                    self.assertEqual(resp1.get("closed_episode_id"), prev_ep_id)
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if any(
+                            ev.kind == EventKind.STATE_CHANGED
+                            and ev.payload.get("reason") == "episode_new"
+                            and ev.payload.get("archived_episode_id") == prev_ep_id
+                            for ev in received
+                        ):
+                            break
+                        time.sleep(0.05)
+
+                    real_events = [
+                        ev
+                        for ev in received
+                        if ev.kind == EventKind.STATE_CHANGED
+                        and ev.payload.get("reason") == "episode_new"
+                        and ev.payload.get("archived_episode_id") == prev_ep_id
+                    ]
+                    self.assertGreaterEqual(len(real_events), 1)
+
+                    # 2) Legacy mock returning episode_id without closed_episode_id still works
+                    with mock.patch.object(
+                        orch,
+                        "archive_and_reset",
+                        return_value={"status": "archived", "episode_id": "ep_legacy_mock"},
+                    ):
+                        code2, resp2 = _http_json(
+                            f"{daemon.url}/api/episodes/new",
+                            method="POST",
+                            token=daemon.token,
+                            body={},
+                        )
+                    self.assertEqual(code2, 200, f"legacy POST /api/episodes/new failed: {resp2}")
+
+                    deadline = time.monotonic() + 3.0
+                    while time.monotonic() < deadline:
+                        if any(
+                            ev.kind == EventKind.STATE_CHANGED
+                            and ev.payload.get("reason") == "episode_new"
+                            and ev.payload.get("archived_episode_id") == "ep_legacy_mock"
+                            for ev in received
+                        ):
+                            break
+                        time.sleep(0.05)
+
+                    legacy_events = [
+                        ev
+                        for ev in received
+                        if ev.kind == EventKind.STATE_CHANGED
+                        and ev.payload.get("reason") == "episode_new"
+                        and ev.payload.get("archived_episode_id") == "ep_legacy_mock"
+                    ]
+                    self.assertGreaterEqual(len(legacy_events), 1)
+                finally:
+                    stop_event.set()
+                    t.join(timeout=3.0)
+                    daemon.stop()
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

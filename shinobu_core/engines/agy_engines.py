@@ -1189,15 +1189,17 @@ class AgyCliEngine:
         *,
         stderr_thread: threading.Thread | None = None,
         wait_timeout: float = 2.0,
+        close_streams: bool = True,
     ) -> None:
         if proc is None:
             return
-        stdin = getattr(proc, "stdin", None)
-        if stdin is not None:
-            try:
-                stdin.close()
-            except Exception:
-                pass
+        if close_streams:
+            stdin = getattr(proc, "stdin", None)
+            if stdin is not None:
+                try:
+                    stdin.close()
+                except Exception:
+                    pass
         try:
             if proc.poll() is None:
                 proc.terminate()
@@ -1210,6 +1212,8 @@ class AgyCliEngine:
                         pass
         except Exception:
             pass
+        if not close_streams:
+            return
         stdout = getattr(proc, "stdout", None)
         if stdout is not None:
             try:
@@ -1246,6 +1250,7 @@ class AgyCliEngine:
         expected_proc: subprocess.Popen[str] | None = None,
         *,
         wait_timeout: float = 2.0,
+        close_streams: bool = True,
     ) -> str:
         with self._proc_lock:
             proc = self._persistent_proc
@@ -1267,6 +1272,7 @@ class AgyCliEngine:
             proc_to_close,
             stderr_thread=stderr_thread,
             wait_timeout=wait_timeout,
+            close_streams=close_streams,
         )
         return "".join(stderr_buf).strip()
 
@@ -1460,6 +1466,7 @@ class AgyCliEngine:
             cwd=self.cwd,
             **self._popen_platform_kwargs(),
         )
+        stderr_buf, stderr_thread = self._start_stderr_drainer(proc)
 
         usage_holder: dict[str, Any] = {"usage": None}
         collected_tool_calls: list[dict[str, Any]] = []
@@ -1480,12 +1487,6 @@ class AgyCliEngine:
                             pass
             except Exception:
                 pass
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
 
         timer: threading.Timer | None = None
         if self.timeout > 0:
@@ -1509,7 +1510,7 @@ class AgyCliEngine:
                     if delta_text:
                         reply_parts.append(delta_text)
                         yield TurnChunk(delta=delta_text)
-            except (ValueError, OSError):
+            except (ValueError, OSError, RuntimeError):
                 if timed_out.is_set():
                     raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
                 raise
@@ -1526,12 +1527,16 @@ class AgyCliEngine:
             if timed_out.is_set():
                 raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
 
-            try:
-                stderr_text = proc.stderr.read().strip() if proc.stderr is not None else ""
-            except (ValueError, OSError):
-                if timed_out.is_set():
-                    raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
-                raise
+            if (
+                stderr_thread is not None
+                and stderr_thread.is_alive()
+                and stderr_thread is not threading.current_thread()
+            ):
+                try:
+                    stderr_thread.join(timeout=0.5)
+                except Exception:
+                    pass
+            stderr_text = "".join(stderr_buf).strip()
 
             if timed_out.is_set():
                 raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
@@ -1554,21 +1559,7 @@ class AgyCliEngine:
         finally:
             if timer is not None:
                 timer.cancel()
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=2.0)
-                    except subprocess.TimeoutExpired:
-                        proc.kill()
-            except Exception:
-                pass
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
-                    try:
-                        stream.close()
-                    except Exception:
-                        pass
+            self._terminate_process(proc, stderr_thread=stderr_thread)
 
     def _stream_persistent_attempt(
         self,
@@ -1611,7 +1602,7 @@ class AgyCliEngine:
 
             def _on_timeout() -> None:
                 timed_out.set()
-                self._reset_persistent_process(proc, wait_timeout=0.5)
+                self._reset_persistent_process(proc, wait_timeout=0.5, close_streams=False)
 
             timer: threading.Timer | None = None
             if self.timeout > 0:
@@ -1634,6 +1625,10 @@ class AgyCliEngine:
                     detail = stderr_text or str(exc)
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
+                except RuntimeError:
+                    if timed_out.is_set():
+                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    raise
 
                 try:
                     while True:
@@ -1682,6 +1677,10 @@ class AgyCliEngine:
                     detail = stderr_text or str(exc)
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
+                except RuntimeError:
+                    if timed_out.is_set():
+                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    raise
 
                 if timed_out.is_set():
                     raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")

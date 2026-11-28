@@ -1226,7 +1226,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         snap = self._ctx.state_machine.snapshot()
         snap["episode_id"] = self._ctx.orchestrator.active_episode_id
         snap["reason"] = "episode_new"
-        snap["archived_episode_id"] = result.get("episode_id")
+        snap["archived_episode_id"] = result.get("closed_episode_id") or result.get("episode_id")
         self._ctx.publish_event(Event(kind=EventKind.STATE_CHANGED, payload=snap))
         self._send_json(HTTPStatus.OK, payload)
 
@@ -1381,6 +1381,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        get_bus = getattr(self._ctx.orchestrator, "_get_hook_bus", None)
+        bus = get_bus() if callable(get_bus) else None
+        if bus is not None:
+            bus.emit("fact_upserted", {"fact": fact, "episode_id": source_episode})
         self._send_json(HTTPStatus.OK, {"status": "saved", "fact": fact})
 
     def _handle_api_memory_facts_delete(self, raw_id: str) -> None:
@@ -1467,6 +1471,80 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             },
         )
 
+    @staticmethod
+    def _merge_memory_search_results(
+        store_results: list[dict[str, Any]],
+        hook_results: list[dict[str, Any]],
+        limit: int,
+    ) -> list[dict[str, Any]]:
+        if limit <= 0:
+            return []
+        if not hook_results:
+            return list(store_results[:limit])
+
+        seen_ids: set[Any] = set()
+        seen_contents: set[str] = set()
+
+        def _mark_if_new(item: Any) -> bool:
+            if not isinstance(item, dict):
+                return True
+            raw_id = item.get("id")
+            id_key: Any = None
+            if raw_id is not None and raw_id != "":
+                try:
+                    hash(raw_id)
+                    id_key = raw_id
+                except TypeError:
+                    id_key = str(raw_id)
+            raw_content = item.get("content")
+            content_key = (
+                raw_content.strip()
+                if isinstance(raw_content, str) and raw_content.strip()
+                else None
+            )
+            if id_key is not None and id_key in seen_ids:
+                return False
+            if content_key is not None and content_key in seen_contents:
+                return False
+            if id_key is not None:
+                seen_ids.add(id_key)
+            if content_key is not None:
+                seen_contents.add(content_key)
+            return True
+
+        k = min(len(hook_results), max(1, limit // 4))
+        store_quota = max(0, limit - k)
+
+        merged: list[dict[str, Any]] = []
+        remaining_store: list[dict[str, Any]] = []
+        for item in store_results:
+            if len(merged) < store_quota:
+                if _mark_if_new(item):
+                    merged.append(item)
+            else:
+                remaining_store.append(item)
+
+        plugin_added = 0
+        remaining_hooks: list[dict[str, Any]] = []
+        for item in hook_results:
+            if plugin_added < k:
+                if _mark_if_new(item):
+                    merged.append(item)
+                    plugin_added += 1
+            else:
+                remaining_hooks.append(item)
+
+        for pool in (remaining_store, remaining_hooks):
+            if len(merged) >= limit:
+                break
+            for item in pool:
+                if len(merged) >= limit:
+                    break
+                if _mark_if_new(item):
+                    merged.append(item)
+
+        return merged[:limit]
+
     def _handle_api_memory_search(self, query: dict[str, list[str]]) -> None:
         limit = self._parse_int_query(query, "limit", default=20, min_val=1, max_val=100)
         if limit is None:
@@ -1476,7 +1554,19 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         if not q:
             self._send_json(HTTPStatus.OK, {"query": "", "results": []})
             return
-        results = self._ctx.orchestrator.store.search(q, limit=limit)
+        store_results = list(self._ctx.orchestrator.store.search(q, limit=limit))
+        hook_results: list[dict[str, Any]] = []
+        get_bus = getattr(self._ctx.orchestrator, "_get_hook_bus", None)
+        bus = get_bus() if callable(get_bus) else None
+        if bus is not None:
+            extra_batches = bus.emit("memory_search", {"query": q, "limit": limit})
+            if isinstance(extra_batches, list):
+                for batch in extra_batches:
+                    if isinstance(batch, list):
+                        for item in batch:
+                            if isinstance(item, dict):
+                                hook_results.append(item)
+        results = self._merge_memory_search_results(store_results, hook_results, limit)
         self._send_json(HTTPStatus.OK, {"query": q, "results": results})
 
     def _handle_api_timemap_list(self, query: dict[str, list[str]]) -> None:
@@ -1518,6 +1608,18 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": str(exc)})
             return
+        get_bus = getattr(self._ctx.orchestrator, "_get_hook_bus", None)
+        bus = get_bus() if callable(get_bus) else None
+        if bus is not None:
+            bus.emit(
+                "schedule_created",
+                {
+                    "id": schedule_id,
+                    "trigger_at": trigger_at.strip(),
+                    "label": label.strip(),
+                    "payload": payload or {},
+                },
+            )
         self._send_json(
             HTTPStatus.CREATED,
             {

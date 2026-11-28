@@ -43,12 +43,29 @@ def _sample_tool() -> ToolSpec:
 
 class TestEngineFactoryAndProtocol(unittest.TestCase):
     def test_lazy_import_does_not_load_google_antigravity(self) -> None:
-        self.assertNotIn("google.antigravity", sys.modules)
-        eng_sdk = create_engine("agy_sdk", mode="gemini", model="gemini-2.5-flash")
-        eng_cli = create_engine("agy_cli", binary="agy")
-        self.assertNotIn("google.antigravity", sys.modules)
-        self.assertIsInstance(eng_sdk, EngineAdapter)
-        self.assertIsInstance(eng_cli, EngineAdapter)
+        import subprocess
+        from pathlib import Path
+
+        repo_root = str(Path(__file__).resolve().parents[1])
+        code = (
+            "import sys; "
+            f"from {EngineAdapter.__module__} import EngineAdapter; "
+            f"from {create_engine.__module__} import create_engine; "
+            "assert 'google.antigravity' not in sys.modules; "
+            "eng_sdk = create_engine('agy_sdk', mode='gemini', model='gemini-2.5-flash'); "
+            "eng_cli = create_engine('agy_cli', binary='agy'); "
+            "assert 'google.antigravity' not in sys.modules; "
+            "assert isinstance(eng_sdk, EngineAdapter); "
+            "assert isinstance(eng_cli, EngineAdapter)"
+        )
+        proc = subprocess.run(
+            [sys.executable, "-c", code],
+            cwd=repo_root,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
 
     def test_factory_creates_all_builtin_engines(self) -> None:
         e_mock = create_engine("mock")
@@ -3065,6 +3082,306 @@ class TestAgyCliEngine(unittest.TestCase):
                     self.assertFalse(high_proc.terminated)
                 finally:
                     p_engine.close()
+
+
+class TestRound3EngineHardening(unittest.TestCase):
+    def test_oneshot_timeout_no_timer_stream_close_and_runtime_error_fallback(self) -> None:
+        main_tid = threading.get_ident()
+        created_procs: list[Any] = []
+
+        def _make_proc(*_args: Any, **_kwargs: Any) -> Any:
+            terminated_event = threading.Event()
+            stdout_close_tids: list[int] = []
+            stderr_close_tids: list[int] = []
+
+            class _BlockingStdout:
+                def __iter__(self) -> "_BlockingStdout":
+                    return self
+
+                def __next__(self) -> str:
+                    if not terminated_event.wait(timeout=2.0):
+                        raise AssertionError("timeout watchdog did not fire")
+                    raise RuntimeError("reentrant call inside <_io.BufferedReader>")
+
+                def close(self) -> None:
+                    stdout_close_tids.append(threading.get_ident())
+
+            class _TrackingStderr:
+                def read(self) -> str:
+                    return ""
+
+                def close(self) -> None:
+                    stderr_close_tids.append(threading.get_ident())
+
+            class _TimeoutProc:
+                def __init__(self) -> None:
+                    self.stdout = _BlockingStdout()
+                    self.stderr = _TrackingStderr()
+                    self.stdout_close_tids = stdout_close_tids
+                    self.stderr_close_tids = stderr_close_tids
+                    self.terminated = False
+                    self._rc: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self.terminated = True
+                    self._rc = -15
+                    terminated_event.set()
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return self._rc if self._rc is not None else 0
+
+                def kill(self) -> None:
+                    self.terminate()
+
+            p = _TimeoutProc()
+            created_procs.append(p)
+            return p
+
+        with (
+            mock.patch("shutil.which", return_value="/opt/agy/bin/agy"),
+            mock.patch("subprocess.Popen", side_effect=_make_proc),
+        ):
+            engine = AgyCliEngine(binary="agy", persistent=False, timeout=1.0)
+            engine.timeout = 0.05
+            req = TurnRequest(episode_id="", system_prefix="SYS", user_text="hang")
+            with self.assertRaises(RuntimeError) as ctx:
+                list(engine.stream_turn(req))
+
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertGreaterEqual(len(created_procs), 1)
+        for proc in created_procs:
+            self.assertTrue(proc.terminated)
+            self.assertEqual(proc.stdout_close_tids, [main_tid])
+            self.assertEqual(proc.stderr_close_tids, [main_tid])
+
+        # Non-timeout RuntimeError from stream parsing must propagate unchanged.
+        err_proc = _FakePopenProcess(
+            [json.dumps({"type": "error", "message": "upstream boom"}) + "\n"],
+            returncode=0,
+        )
+        with (
+            mock.patch("shutil.which", return_value="/opt/agy/bin/agy"),
+            mock.patch("subprocess.Popen", return_value=err_proc),
+        ):
+            engine2 = AgyCliEngine(binary="agy", persistent=False, timeout=5.0)
+            req2 = TurnRequest(episode_id="", system_prefix="SYS", user_text="err")
+            with self.assertRaises(RuntimeError) as ctx2:
+                list(engine2.stream_turn(req2))
+        self.assertIn("upstream boom", str(ctx2.exception))
+        self.assertNotIn("timed out", str(ctx2.exception))
+
+    def test_persistent_timeout_no_timer_stream_close_and_runtime_error_fallback(self) -> None:
+        main_tid = threading.get_ident()
+        created_procs: list[Any] = []
+
+        def _make_persistent_proc(*_args: Any, **_kwargs: Any) -> Any:
+            terminated_event = threading.Event()
+            stdin_close_tids: list[int] = []
+            stdout_close_tids: list[int] = []
+            stderr_close_tids: list[int] = []
+
+            class _TrackingStdin:
+                def write(self, data: str) -> int:
+                    return len(data)
+
+                def flush(self) -> None:
+                    return None
+
+                def close(self) -> None:
+                    stdin_close_tids.append(threading.get_ident())
+
+            class _BlockingPersistentStdout:
+                def readline(self) -> str:
+                    if not terminated_event.wait(timeout=2.0):
+                        raise AssertionError("timeout watchdog did not fire")
+                    raise RuntimeError("reentrant call inside <_io.BufferedReader>")
+
+                def close(self) -> None:
+                    stdout_close_tids.append(threading.get_ident())
+
+            class _TrackingPersistentStderr:
+                def readline(self) -> str:
+                    terminated_event.wait(timeout=2.0)
+                    return ""
+
+                def close(self) -> None:
+                    stderr_close_tids.append(threading.get_ident())
+
+            class _PersistentTimeoutProc:
+                def __init__(self) -> None:
+                    self.stdin = _TrackingStdin()
+                    self.stdout = _BlockingPersistentStdout()
+                    self.stderr = _TrackingPersistentStderr()
+                    self.stdin_close_tids = stdin_close_tids
+                    self.stdout_close_tids = stdout_close_tids
+                    self.stderr_close_tids = stderr_close_tids
+                    self.terminated = False
+                    self._rc: int | None = None
+
+                def poll(self) -> int | None:
+                    return self._rc
+
+                def terminate(self) -> None:
+                    self.terminated = True
+                    self._rc = -15
+                    terminated_event.set()
+
+                def wait(self, timeout: float | None = None) -> int:
+                    return self._rc if self._rc is not None else 0
+
+                def kill(self) -> None:
+                    self.terminate()
+
+            p = _PersistentTimeoutProc()
+            created_procs.append(p)
+            return p
+
+        with (
+            mock.patch("shutil.which", return_value="/opt/agy/bin/agy"),
+            mock.patch("subprocess.Popen", side_effect=_make_persistent_proc),
+        ):
+            engine = AgyCliEngine(binary="agy", persistent=True, timeout=1.0)
+            engine.timeout = 0.05
+            try:
+                req = TurnRequest(episode_id="ep-persist-timeout", system_prefix="SYS", user_text="hang")
+                with self.assertRaises(RuntimeError) as ctx:
+                    list(engine.stream_turn(req))
+            finally:
+                engine.close()
+
+        self.assertIn("timed out", str(ctx.exception))
+        self.assertGreaterEqual(len(created_procs), 1)
+        for proc in created_procs:
+            self.assertTrue(proc.terminated)
+            self.assertEqual(proc.stdin_close_tids, [main_tid])
+            self.assertEqual(proc.stdout_close_tids, [main_tid])
+            self.assertEqual(proc.stderr_close_tids, [main_tid])
+        self.assertIsNone(engine._persistent_proc)
+
+    def test_openai_compat_gcp_metadata_401_clears_cache_and_retries_once(self) -> None:
+        import urllib.error
+
+        class _FakeHTTPResponse:
+            def __init__(self, body: bytes) -> None:
+                self._body = body
+
+            def read(self) -> bytes:
+                return self._body
+
+            def __enter__(self) -> "_FakeHTTPResponse":
+                return self
+
+            def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> bool:
+                return False
+
+        # 1) First 401 clears cached GCP token, rebuilds Request with fresh token, and succeeds.
+        engine = OpenAICompatEngine(
+            base_url="http://127.0.0.1:18080/v1",
+            model="vertex-model",
+            retry_max_attempts=1,
+        )
+        engine._cached_gcp_token = "stale-token"
+        engine._cached_gcp_token_expiry = 9999999999.0
+        seen_auths: list[str | None] = []
+        cache_cleared_before_refresh = False
+
+        def _fake_build_headers(*, stream: bool) -> dict[str, str]:
+            nonlocal cache_cleared_before_refresh
+            if not engine._cached_gcp_token:
+                self.assertEqual(engine._cached_gcp_token_expiry, 0.0)
+                cache_cleared_before_refresh = True
+                engine._cached_gcp_token = "fresh-token"
+                engine._cached_gcp_token_expiry = 9999999999.0
+            return {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {engine._cached_gcp_token}",
+            }
+
+        def _urlopen_recover(req: Any, timeout: float = 0.0) -> _FakeHTTPResponse:
+            auth = req.get_header("Authorization")
+            seen_auths.append(auth)
+            if len(seen_auths) == 1:
+                raise urllib.error.HTTPError(
+                    req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"token expired")
+                )
+            body = json.dumps(
+                {"choices": [{"message": {"role": "assistant", "content": '{"ok": true}'}}]}
+            ).encode("utf-8")
+            return _FakeHTTPResponse(body)
+
+        with (
+            mock.patch.object(engine, "_uses_gcp_metadata", return_value=True),
+            mock.patch.object(engine, "_build_headers", side_effect=_fake_build_headers),
+            mock.patch("urllib.request.urlopen", side_effect=_urlopen_recover),
+        ):
+            result = engine.complete_json("return json", "ping")
+
+        self.assertEqual(result, {"ok": True})
+        self.assertTrue(cache_cleared_before_refresh)
+        self.assertEqual(seen_auths, ["Bearer stale-token", "Bearer fresh-token"])
+
+        # 2) Second consecutive 401 must NOT retry infinitely and must raise HTTP 401 RuntimeError.
+        engine2 = OpenAICompatEngine(
+            base_url="http://127.0.0.1:18080/v1",
+            model="vertex-model",
+            retry_max_attempts=3,
+        )
+        engine2._cached_gcp_token = "stale-token"
+        engine2._cached_gcp_token_expiry = 9999999999.0
+        seen_auths_2: list[str | None] = []
+
+        def _fake_build_headers_2(*, stream: bool) -> dict[str, str]:
+            if not engine2._cached_gcp_token:
+                engine2._cached_gcp_token = "still-bad-token"
+                engine2._cached_gcp_token_expiry = 9999999999.0
+            return {
+                "Content-Type": "application/json",
+                "Authorization": f"Bearer {engine2._cached_gcp_token}",
+            }
+
+        def _urlopen_always_401(req: Any, timeout: float = 0.0) -> Any:
+            seen_auths_2.append(req.get_header("Authorization"))
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"still unauthorized")
+            )
+
+        with (
+            mock.patch.object(engine2, "_uses_gcp_metadata", return_value=True),
+            mock.patch.object(engine2, "_build_headers", side_effect=_fake_build_headers_2),
+            mock.patch("urllib.request.urlopen", side_effect=_urlopen_always_401),
+        ):
+            with self.assertRaises(RuntimeError) as ctx401:
+                engine2._open_request({"messages": [{"role": "user", "content": "hi"}]}, stream=False)
+
+        self.assertIn("HTTP 401", str(ctx401.exception))
+        self.assertEqual(seen_auths_2, ["Bearer stale-token", "Bearer still-bad-token"])
+        self.assertEqual(engine2._cached_gcp_token, "")
+        self.assertEqual(engine2._cached_gcp_token_expiry, 0.0)
+
+        # 3) Non-GCP metadata 401 must fail immediately without retrying.
+        engine3 = OpenAICompatEngine(
+            base_url="http://127.0.0.1:18080/v1",
+            model="plain-model",
+            api_key="bad-key",
+            retry_max_attempts=3,
+        )
+        seen_auths_3: list[str | None] = []
+
+        def _urlopen_plain_401(req: Any, timeout: float = 0.0) -> Any:
+            seen_auths_3.append(req.get_header("Authorization"))
+            raise urllib.error.HTTPError(
+                req.full_url, 401, "Unauthorized", {}, io.BytesIO(b"bad api key")
+            )
+
+        with mock.patch("urllib.request.urlopen", side_effect=_urlopen_plain_401):
+            with self.assertRaises(RuntimeError) as ctx_plain:
+                engine3._open_request({"messages": [{"role": "user", "content": "hi"}]}, stream=False)
+
+        self.assertIn("HTTP 401", str(ctx_plain.exception))
+        self.assertEqual(len(seen_auths_3), 1)
 
 
 if __name__ == "__main__":

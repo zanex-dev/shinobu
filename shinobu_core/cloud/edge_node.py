@@ -8,8 +8,10 @@ import hmac
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import ipaddress
 import json
+import math
 import os
 from pathlib import Path
+import re
 import signal
 import socket
 import subprocess
@@ -211,6 +213,71 @@ def _extract_path_operand(token: str) -> str | None:
     return cleaned or None
 
 
+def _is_symlink_or_has_symlink_ancestor(path_obj: Path, base: Path) -> bool:
+    cur = path_obj
+    first = True
+    while True:
+        try:
+            if cur.is_symlink() or (hasattr(cur, "is_junction") and cur.is_junction()):
+                return True
+            if first and cur.exists():
+                return True
+        except OSError:
+            return False
+        first = False
+        if cur == base or cur.parent == cur:
+            break
+        cur = cur.parent
+    return False
+
+
+_WIN_PATH_REGEX_META_CHARS = frozenset("+*?[](){}|^$<>")
+
+
+def _is_win_drive_abs_path(token: str) -> bool:
+    return (
+        len(token) >= 3
+        and token[0].isascii()
+        and token[0].isalpha()
+        and token[1] == ":"
+        and token[2] in ("\\", "/")
+    )
+
+
+def _is_win_drive_relative_path(token: str) -> bool:
+    if not (len(token) >= 2 and token[0].isascii() and token[0].isalpha() and token[1] == ":"):
+        return False
+    rest = token[2:]
+    if rest.startswith(("\\", "/")):
+        return False
+    return not any(ch.isspace() or ch == ":" for ch in rest)
+
+
+def _is_win_unc_path(token: str) -> bool:
+    if not token.startswith("\\\\"):
+        return False
+    if len(token) == 2:
+        return True
+    if token[2] in (".", "?") or "\\" in token[2:] or "/" in token[2:]:
+        return True
+    return not any(ch in _WIN_PATH_REGEX_META_CHARS for ch in token)
+
+
+_PURE_REGEX_ESCAPE_RE = re.compile(
+    r"^(?:\\(?:[dDwWsSbBAZz](?:[+*?]|\{\d+(?:,\d*)?\})|[+*?\[\](){}|^$<>.]|<[A-Za-z0-9_.*+?^$-]+(?:\\>)?))+$"
+)
+
+
+def _is_win_root_relative_path(token: str) -> bool:
+    if token == "\\":
+        return True
+    if not token.startswith("\\") or token.startswith("\\\\"):
+        return False
+    if "/" in token or any(ch.isspace() for ch in token):
+        return True
+    return not bool(_PURE_REGEX_ESCAPE_RE.match(token))
+
+
 def _validate_argv_paths(args: Sequence[str], cwd: Path, roots: Sequence[Path]) -> str | None:
     """Return an error reason if any argv operand escapes allowed_roots, else None."""
     for raw in args:
@@ -233,10 +300,27 @@ def _validate_argv_paths(args: Sequence[str], cwd: Path, roots: Sequence[Path]) 
                 return f"absolute path argument '{raw}' escapes allowed_roots"
             continue
 
-        if _has_parent_traversal_segment(operand):
+        # Reject Windows UNC, root-relative (`\...`), and drive-relative (`C:...`) paths.
+        if (
+            _is_win_drive_abs_path(operand)
+            or _is_win_drive_relative_path(operand)
+            or _is_win_unc_path(operand)
+            or _is_win_root_relative_path(operand)
+        ):
+            return f"path argument '{raw}' escapes allowed_roots"
+
+        if operand.startswith("\\") and not _has_parent_traversal_segment(operand):
+            continue
+
+        has_sep = "/" in operand or "\\" in operand
+        if (
+            _has_parent_traversal_segment(operand)
+            or has_sep
+            or _is_symlink_or_has_symlink_ancestor(cwd / candidate_path, cwd)
+        ):
             resolved = (cwd / candidate_path).resolve(strict=False)
             if not _is_within_roots(resolved, roots):
-                return f"relative path traversal '{raw}' escapes allowed_roots"
+                return f"relative path argument '{raw}' escapes allowed_roots"
     return None
 
 
@@ -291,10 +375,12 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
 
     def _send_json(self, status: int, payload: Mapping[str, Any]) -> None:
         body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+        self.close_connection = True
         self.send_response(status)
         self.send_header("Content-Type", "application/json; charset=utf-8")
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
         self.end_headers()
         self.wfile.write(body)
 
@@ -356,7 +442,11 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
             self._send_json(503, {"ok": False, "error": "local_engine is not configured"})
             return
 
-        req = self._node._build_turn_request(body)
+        try:
+            req = self._node._build_turn_request(body)
+        except ValueError as exc:
+            self._send_json(400, {"ok": False, "error": str(exc)})
+            return
         headers_sent = False
         saw_done = False
         try:
@@ -457,8 +547,8 @@ class EdgeNodeServer:
             raise ValueError("port must be between 0 and 65535")
 
         timeout_val = float(exec_timeout_sec)
-        if timeout_val <= 0:
-            raise ValueError("exec_timeout_sec must be greater than 0")
+        if not math.isfinite(timeout_val) or timeout_val <= 0:
+            raise ValueError("exec_timeout_sec must be a finite number greater than 0")
 
         validated_bubble_url = ""
         if airi_bubble_url and str(airi_bubble_url).strip():
@@ -598,7 +688,10 @@ class EdgeNodeServer:
         if mode != "stream_turn":
             return 400, {"ok": False, "error": f"unsupported turn mode: {mode}"}
 
-        req = self._build_turn_request(payload)
+        try:
+            req = self._build_turn_request(payload)
+        except ValueError as exc:
+            return 400, {"ok": False, "error": str(exc)}
 
         delta_parts: list[str] = []
         tool_calls: list[dict[str, Any]] = []
@@ -701,8 +794,8 @@ class EdgeNodeServer:
                 parsed_timeout = float(req_timeout)
             except (TypeError, ValueError):
                 return 400, {"ok": False, "error": "timeout_sec must be a positive number"}
-            if parsed_timeout <= 0:
-                return 400, {"ok": False, "error": "timeout_sec must be greater than 0"}
+            if not math.isfinite(parsed_timeout) or parsed_timeout <= 0:
+                return 400, {"ok": False, "error": "timeout_sec must be a finite number greater than 0"}
             timeout = min(parsed_timeout, self.exec_timeout_sec)
 
         try:

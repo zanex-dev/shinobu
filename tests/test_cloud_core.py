@@ -236,6 +236,51 @@ class TestCommandClassifier(unittest.TestCase):
                 tier, reason = classify_command(argv)
                 self.assertEqual(tier, CommandTier.L2_FORBIDDEN, reason)
 
+    def test_l2_inline_quoted_and_windows_hard_blocks(self) -> None:
+        inline_forbidden_cmds = [
+            ["bash", "-c", '"sudo whoami"'],
+            ["cmd", "/c", '"runas /user:Administrator cmd"'],
+            ["bash", "-c", '"pkexec id"'],
+            ["bash", "-c", '"doas id"'],
+            ["cmd", "/c", '"gsudo whoami"'],
+            ["cmd", "/c", '"rd /s /q C:\\"'],
+            ["cmd", "/c", '"rmdir /s/q C:\\Windows\\System32"'],
+            ["cmd", "/c", '"del /f /s /q C:\\*"'],
+            ["cmd", "/c", '"erase /s /q D:\\*.*"'],
+            ["cmd", "/c", '"rd C:\\ /s /q"'],
+            ["powershell", "-Command", '"Remove-Item -Recurse -Force C:\\"'],
+            ["cmd", "/c", '"regedit /s evil.reg"'],
+            ["regedit"],
+            [
+                "powershell",
+                "-Command",
+                'Set-ItemProperty -Path "HKLM:\\Software\\Test" -Name "Run" -Value "evil"',
+            ],
+            [
+                "powershell",
+                "-Command",
+                'Remove-ItemProperty -Path HKCU:\\Software\\Test -Name "Run"',
+            ],
+            [
+                "powershell",
+                "-Command",
+                'New-ItemProperty -Path Registry::HKEY_LOCAL_MACHINE\\Software\\Test -Name X -Value 1',
+            ],
+        ]
+        for argv in inline_forbidden_cmds:
+            with self.subTest(argv=argv):
+                tier, reason = classify_command(argv)
+                self.assertEqual(tier, CommandTier.L2_FORBIDDEN, reason)
+
+        non_critical_l1_cmds = [
+            ["cmd", "/c", "rd /s /q C:\\Users\\alice\\tmp\\build"],
+            ["powershell", "-Command", "Set-ItemProperty -Path ./demo.txt -Name IsReadOnly -Value $false"],
+        ]
+        for argv in non_critical_l1_cmds:
+            with self.subTest(argv=argv):
+                tier, reason = classify_command(argv)
+                self.assertEqual(tier, CommandTier.L1_APPROVAL, reason)
+
     def test_l1_approval_required_and_redirection_downgrade(self) -> None:
         l1_cmds = [
             ["python", "-m", "unittest"],

@@ -983,16 +983,17 @@ class Orchestrator:
         tools = self._collect_tools(ep_id, mood_queue)
         tool_map: dict[str, ToolSpec] = {t.name: t for t in tools}
 
-        ev = self._transition_state("thinking", ep_id)
-        if ev is not None:
-            yield ev
-
         assistant_parts: list[str] = []
         tool_rounds = 0
         user_pushed_to_history = False
         effective_effort = ""
+        state_reset = False
 
         try:
+            ev = self._transition_state("thinking", ep_id)
+            if ev is not None:
+                yield ev
+
             for round_idx in range(self.max_tool_rounds + 1):
                 if round_idx == 0:
                     effective_effort = self._resolve_turn_effort(text, working_history)
@@ -1139,6 +1140,7 @@ class Orchestrator:
             self._touch_activity(ep_id)
 
             idle_ev = self._transition_state("idle", ep_id)
+            state_reset = True
             if idle_ev is not None:
                 yield idle_ev
 
@@ -1157,9 +1159,14 @@ class Orchestrator:
         except Exception as exc:
             yield self._make_event("error", {"error": str(exc)}, ep_id)
             idle_ev = self._transition_state("idle", ep_id)
+            state_reset = True
             if idle_ev is not None:
                 yield idle_ev
             raise
+        finally:
+            if not state_reset and self._state != "idle":
+                self._transition_state("idle", ep_id)
+                self._touch_activity(ep_id)
 
     # ------------------------------------------------------------------
     # Sleep-time consolidation & episode rotation

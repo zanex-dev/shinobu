@@ -17,11 +17,14 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import hmac
+import ipaddress
 import json
 import re
 import sys
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -34,6 +37,8 @@ from shinobu_core.core.kernel import default_home
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 18791
 DEFAULT_VOICE = "zh-CN-XiaoyiNeural"
+MAX_JSON_BODY_BYTES = 1 * 1024 * 1024
+MAX_UPSTREAM_AUDIO_BYTES = 32 * 1024 * 1024
 
 EDGE_TTS_MISSING_MSG = "edge-tts is not installed; install with: pip install -e '.[tts-edge]'"
 
@@ -138,6 +143,8 @@ def load_upstream_config(path: Path) -> dict[str, Any]:
 
 def save_upstream_config(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
     base_url = str(cfg.get("base_url") or "").strip().rstrip("/")
+    if base_url:
+        base_url = validate_upstream_base_url(base_url)
     api_key = str(cfg.get("api_key") or "").strip()
     enabled = bool(cfg.get("enabled", bool(base_url))) and bool(base_url)
     try:
@@ -151,11 +158,150 @@ def save_upstream_config(path: Path, cfg: dict[str, Any]) -> dict[str, Any]:
         "api_key": api_key,
         "timeout_sec": timeout_sec,
     }
+    import os
+    import tempfile
+    import time
+
     path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".json.tmp")
-    tmp.write_text(json.dumps(normalized, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-    tmp.replace(path)
+    payload = json.dumps(normalized, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: str | None = None
+    try:
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            dir=str(path.parent),
+            prefix=f".{path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as fh:
+            tmp_path = fh.name
+            fh.write(payload)
+            fh.flush()
+            try:
+                os.fsync(fh.fileno())
+            except OSError:
+                pass
+        for attempt in range(5):
+            try:
+                os.replace(tmp_path, path)
+                tmp_path = None
+                break
+            except PermissionError:
+                if attempt == 4:
+                    raise
+                time.sleep(0.01 * (attempt + 1))
+    finally:
+        if tmp_path is not None:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
     return normalized
+
+
+def _normalize_host_token(host: str | None) -> str:
+    if not host:
+        return ""
+    h = host.strip().lower()
+    if h.startswith("[") and h.endswith("]"):
+        h = h[1:-1]
+    return h
+
+
+def _is_loopback_hostname(host: str | None) -> bool:
+    h = _normalize_host_token(host)
+    if not h:
+        return False
+    if h == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(h).is_loopback
+    except ValueError:
+        return False
+
+
+def _host_matches(host: str | None, target: str | None) -> bool:
+    h = _normalize_host_token(host)
+    t = _normalize_host_token(target)
+    if not h or not t:
+        return False
+    try:
+        h_ip = ipaddress.ip_address(h)
+        t_ip = ipaddress.ip_address(t)
+        return (not t_ip.is_unspecified) and h_ip == t_ip
+    except ValueError:
+        return h == t
+
+
+def _extract_host_header_hostname(host_header: str | None) -> str | None:
+    if not host_header:
+        return None
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in host_header):
+        return None
+    raw = host_header.strip()
+    if not raw or any(ch in raw for ch in ("/", "\\", "@", " ", "\t", "\r", "\n")):
+        return None
+    try:
+        parsed = urllib.parse.urlsplit(f"http://{raw}")
+        _ = parsed.port
+    except ValueError:
+        return None
+    if parsed.path or parsed.query or parsed.fragment or parsed.username or parsed.password:
+        return None
+    return parsed.hostname
+
+
+def _is_loopback_host_header(host_header: str | None) -> bool:
+    return _is_loopback_hostname(_extract_host_header_hostname(host_header))
+
+
+def _is_allowed_host_header(host_header: str | None, bind_host: str | None = None) -> bool:
+    hostname = _extract_host_header_hostname(host_header)
+    if not hostname:
+        return False
+    if _is_loopback_hostname(hostname):
+        return True
+    return _host_matches(hostname, bind_host)
+
+
+def _is_loopback_origin(origin: str | None) -> bool:
+    if not origin:
+        return False
+    raw = origin.strip()
+    if raw.lower() == "null":
+        return False
+    try:
+        parsed = urllib.parse.urlsplit(raw)
+        _ = parsed.port
+    except ValueError:
+        return False
+    if parsed.scheme not in ("http", "https"):
+        return False
+    if (
+        parsed.path not in ("", "/")
+        or parsed.query
+        or parsed.fragment
+        or parsed.username
+        or parsed.password
+    ):
+        return False
+    return _is_loopback_hostname(parsed.hostname)
+
+
+def validate_upstream_base_url(base_url: str) -> str:
+    cleaned = str(base_url or "").strip().rstrip("/")
+    if not cleaned or any(ch in cleaned for ch in ("\r", "\n", "\x00")):
+        raise ValueError("Invalid upstream base_url: must be a valid http(s) URL with hostname")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https") or not parsed.hostname:
+        raise ValueError(
+            f"Invalid upstream base_url: {cleaned!r} (only http/https with hostname allowed)"
+        )
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"Invalid upstream base_url port: {cleaned!r}") from exc
+    return cleaned
 
 
 def build_upstream_speech_url(base_url: str) -> str:
@@ -171,8 +317,11 @@ def forward_to_upstream(
     cfg: dict[str, Any],
     payload: dict[str, Any],
     cleaned_text: str,
+    *,
+    max_response_bytes: int = MAX_UPSTREAM_AUDIO_BYTES,
 ) -> tuple[bytes, str]:
-    target = build_upstream_speech_url(cfg["base_url"])
+    base_url = validate_upstream_base_url(str(cfg.get("base_url") or ""))
+    target = build_upstream_speech_url(base_url)
     forward_body = dict(payload)
     forward_body["input"] = cleaned_text
     data = json.dumps(forward_body, ensure_ascii=False).encode("utf-8")
@@ -184,7 +333,11 @@ def forward_to_upstream(
         headers["Authorization"] = f"Bearer {cfg['api_key']}"
     req = urllib.request.Request(target, data=data, headers=headers, method="POST")
     with urllib.request.urlopen(req, timeout=cfg["timeout_sec"]) as resp:
-        audio = resp.read()
+        audio = resp.read(max_response_bytes + 1)
+        if len(audio) > max_response_bytes:
+            raise RuntimeError(
+                f"Upstream GPU TTS audio response exceeded max size ({max_response_bytes} bytes)"
+            )
         content_type = resp.headers.get("Content-Type") or "audio/wav"
         if not audio:
             raise RuntimeError("Upstream GPU TTS returned empty audio")
@@ -242,13 +395,17 @@ class EdgeTTSServer(ThreadingHTTPServer):
         server_address: tuple[str, int],
         default_voice: str = DEFAULT_VOICE,
         upstream_path: Path | None = None,
+        admin_token: str | None = None,
     ) -> None:
         raw_host, port = server_address
         safe_host = validate_bind_host(raw_host)
+        self.bind_host: str = safe_host
         self.default_voice = default_voice
         self.upstream_path = (
             Path(upstream_path) if upstream_path is not None else default_upstream_path()
         )
+        token = str(admin_token).strip() if admin_token is not None else ""
+        self.admin_token: str | None = token or None
         super().__init__((safe_host, int(port)), EdgeTTSHandler)
 
 
@@ -260,12 +417,60 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
         sys.stdout.flush()
 
     def _send_cors_headers(self) -> None:
-        self.send_header("Access-Control-Allow-Origin", "*")
-        self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
-        self.send_header(
-            "Access-Control-Allow-Headers",
-            "Authorization, Content-Type, X-Requested-With",
-        )
+        origin = self.headers.get("Origin")
+        if _is_loopback_origin(origin):
+            assert origin is not None
+            self.send_header("Access-Control-Allow-Origin", origin.strip())
+            self.send_header("Access-Control-Allow-Methods", "GET, POST, OPTIONS")
+            self.send_header(
+                "Access-Control-Allow-Headers",
+                "Authorization, Content-Type, X-Requested-With",
+            )
+        self.send_header("Vary", "Origin")
+
+    def _check_loopback_host(self) -> bool:
+        bind_host = getattr(self.server, "bind_host", None)
+        if not bind_host:
+            server_addr = getattr(self.server, "server_address", None)
+            if isinstance(server_addr, tuple) and server_addr:
+                bind_host = str(server_addr[0])
+        if not _is_allowed_host_header(self.headers.get("Host"), bind_host=bind_host):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": {"message": "Forbidden: Host header must be loopback or bound host"}},
+            )
+            return False
+        return True
+
+    def _check_loopback_origin(self) -> bool:
+        origin = self.headers.get("Origin")
+        if origin is not None and not _is_loopback_origin(origin):
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": {"message": "Forbidden: Origin header must be loopback"}},
+            )
+            return False
+        return True
+
+    def _check_admin_token(self) -> bool:
+        expected = self.server.admin_token
+        if not expected:
+            return True
+        auth = str(self.headers.get("Authorization") or "").strip()
+        scheme, _, supplied = auth.partition(" ")
+        if scheme.lower() != "bearer" or not supplied.strip():
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": {"message": "Unauthorized: Bearer admin token required"}},
+            )
+            return False
+        if not hmac.compare_digest(supplied.strip(), expected):
+            self._send_json(
+                HTTPStatus.UNAUTHORIZED,
+                {"error": {"message": "Unauthorized: invalid admin token"}},
+            )
+            return False
+        return True
 
     def _send_json(self, status: int, payload: dict[str, Any]) -> None:
         raw = json.dumps(payload, ensure_ascii=False).encode("utf-8")
@@ -276,27 +481,48 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _read_json_body(self) -> tuple[dict[str, Any] | None, str | None]:
-        try:
-            length = int(self.headers.get("Content-Length", "0"))
-        except ValueError:
+    def _read_json_body(
+        self,
+        max_bytes: int = MAX_JSON_BODY_BYTES,
+    ) -> tuple[dict[str, Any] | None, HTTPStatus | None, str | None]:
+        raw_len = self.headers.get("Content-Length")
+        if raw_len is None:
             length = 0
-        raw_body = self.rfile.read(max(0, length))
+        else:
+            try:
+                length = int(raw_len.strip())
+            except ValueError:
+                return None, HTTPStatus.BAD_REQUEST, "Invalid Content-Length header"
+        if length < 0:
+            return None, HTTPStatus.BAD_REQUEST, "Negative Content-Length header is not allowed"
+        if length > max_bytes:
+            return (
+                None,
+                HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
+                f"Request body too large (max {max_bytes} bytes)",
+            )
+        raw_body = self.rfile.read(length) if length > 0 else b""
         try:
             payload = json.loads(raw_body.decode("utf-8")) if raw_body else {}
         except Exception as exc:
-            return None, f"Invalid JSON body: {exc}"
+            return None, HTTPStatus.BAD_REQUEST, f"Invalid JSON body: {exc}"
         if not isinstance(payload, dict):
-            return None, "Request body must be a JSON object"
-        return payload, None
+            return None, HTTPStatus.BAD_REQUEST, "Request body must be a JSON object"
+        return payload, None, None
 
     def do_OPTIONS(self) -> None:
+        if not self._check_loopback_host():
+            return
+        if not self._check_loopback_origin():
+            return
         self.send_response(HTTPStatus.NO_CONTENT)
         self._send_cors_headers()
         self.send_header("Content-Length", "0")
         self.end_headers()
 
     def do_GET(self) -> None:
+        if not self._check_loopback_host():
+            return
         path = self.path.split("?", 1)[0].rstrip("/") or "/"
         cfg = load_upstream_config(self.server.upstream_path)
 
@@ -314,6 +540,10 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
             )
             return
         if path == "/api/upstream":
+            if not self._check_loopback_origin():
+                return
+            if not self._check_admin_token():
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -348,14 +578,34 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
         self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Not found: {path}"}})
 
     def do_POST(self) -> None:
+        if not self._check_loopback_host():
+            return
+        if not self._check_loopback_origin():
+            return
         path = self.path.split("?", 1)[0].rstrip("/")
 
         if path == "/api/upstream":
-            payload, err = self._read_json_body()
-            if err or payload is None:
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": err}})
+            ctype = str(self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json(
+                    HTTPStatus.UNSUPPORTED_MEDIA_TYPE,
+                    {"error": {"message": "Content-Type must be application/json"}},
+                )
                 return
-            saved = save_upstream_config(self.server.upstream_path, payload)
+            if not self._check_admin_token():
+                return
+            payload, err_status, err = self._read_json_body()
+            if err or payload is None:
+                self._send_json(
+                    err_status or HTTPStatus.BAD_REQUEST,
+                    {"error": {"message": err}},
+                )
+                return
+            try:
+                saved = save_upstream_config(self.server.upstream_path, payload)
+            except ValueError as exc:
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": str(exc)}})
+                return
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -372,9 +622,12 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.NOT_FOUND, {"error": {"message": f"Not found: {path}"}})
             return
 
-        payload, err = self._read_json_body()
+        payload, err_status, err = self._read_json_body()
         if err or payload is None:
-            self._send_json(HTTPStatus.BAD_REQUEST, {"error": {"message": err}})
+            self._send_json(
+                err_status or HTTPStatus.BAD_REQUEST,
+                {"error": {"message": err}},
+            )
             return
 
         text = clean_speech_text(payload.get("input", ""))
@@ -494,6 +747,16 @@ def register_tts_gateway_arguments(parser: argparse.ArgumentParser) -> argparse.
         default=None,
         help="Path to upstream.json (default: <shinobu_home>/tts/upstream.json).",
     )
+    import os
+
+    parser.add_argument(
+        "--admin-token",
+        default=os.environ.get("SHINOBU_TTS_ADMIN_TOKEN"),
+        help=(
+            "Optional Bearer admin token protecting /v1/admin/* endpoints "
+            "(defaults to SHINOBU_TTS_ADMIN_TOKEN env var)."
+        ),
+    )
     action_group = parser.add_mutually_exclusive_group()
     action_group.add_argument(
         "--set-upstream",
@@ -537,15 +800,25 @@ def run_tts_gateway_cli(args: argparse.Namespace, *, home: Path | None = None) -
 
     if getattr(args, "set_upstream", None) is not None:
         existing = load_upstream_config(upstream_path)
-        saved = save_upstream_config(
-            upstream_path,
-            {
-                "enabled": True,
-                "base_url": str(args.set_upstream),
-                "api_key": str(getattr(args, "upstream_key", "") or ""),
-                "timeout_sec": existing["timeout_sec"],
-            },
-        )
+        try:
+            saved = save_upstream_config(
+                upstream_path,
+                {
+                    "enabled": True,
+                    "base_url": str(args.set_upstream),
+                    "api_key": str(getattr(args, "upstream_key", "") or ""),
+                    "timeout_sec": existing["timeout_sec"],
+                },
+            )
+        except ValueError as exc:
+            if as_json:
+                print(
+                    json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False),
+                    flush=True,
+                )
+            else:
+                print(f"[tts-gateway] Invalid --set-upstream: {exc}", file=sys.stderr, flush=True)
+            return 2
         _emit_summary(_upstream_summary(saved, upstream_path, status="updated"), as_json=as_json)
         return 0
 
@@ -577,12 +850,18 @@ def run_tts_gateway_cli(args: argparse.Namespace, *, home: Path | None = None) -
             print(f"[tts-gateway] Invalid --host: {exc}", file=sys.stderr, flush=True)
         return 2
 
+    import os
+
     port = int(getattr(args, "port", DEFAULT_PORT))
     voice = str(getattr(args, "voice", DEFAULT_VOICE))
+    admin_token = getattr(args, "admin_token", None)
+    if admin_token is None:
+        admin_token = os.environ.get("SHINOBU_TTS_ADMIN_TOKEN")
     server = EdgeTTSServer(
         (safe_host, port),
         default_voice=voice,
         upstream_path=upstream_path,
+        admin_token=admin_token,
     )
     cfg = load_upstream_config(server.upstream_path)
     mode = (

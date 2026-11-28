@@ -21,6 +21,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from typing import Any
 
 from shinobu_core.core.kernel import default_home
@@ -126,17 +127,28 @@ def _backup_mcp_config(config_path: Path, home_path: Path) -> Path | None:
 
 def _atomic_write_json(target_path: Path, payload: dict[str, Any]) -> None:
     target_path.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path = target_path.parent / f".{target_path.name}.{os.getpid()}.tmp"
     serialized = json.dumps(payload, ensure_ascii=False, indent=2) + "\n"
+    tmp_path: Path | None = None
     try:
-        tmp_path.write_text(serialized, encoding="utf-8")
+        with tempfile.NamedTemporaryFile(
+            mode="w",
+            encoding="utf-8",
+            newline="\n",
+            dir=str(target_path.parent),
+            prefix=f".{target_path.name}.",
+            suffix=".tmp",
+            delete=False,
+        ) as handle:
+            tmp_path = Path(handle.name)
+            handle.write(serialized)
+            handle.flush()
         os.replace(tmp_path, target_path)
     except Exception:
-        try:
-            if tmp_path.exists():
-                tmp_path.unlink()
-        except OSError:
-            pass
+        if tmp_path is not None:
+            try:
+                tmp_path.unlink(missing_ok=True)
+            except OSError:
+                pass
         raise
 
 
@@ -239,26 +251,82 @@ def install_mcp_preset(
     }
 
 
+def _has_explicit_path(raw: str) -> bool:
+    drive, _ = os.path.splitdrive(raw)
+    if drive:
+        return True
+    return ("/" in raw) or ("\\" in raw) or (os.sep in raw) or (bool(os.altsep) and os.altsep in raw)
+
+
+def _which_without_cwd(raw: str, *, path: str | None = None) -> str | None:
+    found = shutil.which(raw, path=path) if path is not None else shutil.which(raw)
+    if not found:
+        return None
+    try:
+        cwd_norm = os.path.normcase(str(Path.cwd().resolve()))
+        found_parent_norm = os.path.normcase(str(Path(found).resolve().parent))
+    except OSError:
+        return found
+    if found_parent_norm != cwd_norm:
+        return found
+
+    effective_path = path if path is not None else os.environ.get("PATH", "")
+    explicit_dirs: list[str] = []
+    cwd_explicitly_in_path = False
+    for entry in effective_path.split(os.pathsep):
+        cleaned = entry.strip().strip('"')
+        if not cleaned or cleaned in (".", "./", ".\\", os.curdir):
+            continue
+        explicit_dirs.append(cleaned)
+        try:
+            p = Path(cleaned)
+            if p.is_absolute() and os.path.normcase(str(p.resolve())) == cwd_norm:
+                cwd_explicitly_in_path = True
+        except OSError:
+            pass
+
+    if not explicit_dirs:
+        return None
+
+    for entry in explicit_dirs:
+        candidate = shutil.which(os.path.join(entry, raw))
+        if not candidate:
+            continue
+        try:
+            cand_parent_norm = os.path.normcase(str(Path(candidate).resolve().parent))
+            if cand_parent_norm == cwd_norm and not cwd_explicitly_in_path:
+                continue
+        except OSError:
+            pass
+        return candidate
+    return None
+
+
 def _resolve_agy_binary(agy_bin: str) -> str | None:
     raw = str(agy_bin or "").strip()
     if not raw:
         return None
-    candidate = Path(raw)
-    if candidate.is_file():
-        return str(candidate)
-    return shutil.which(raw, path=_augmented_agy_path())
+    if _has_explicit_path(raw):
+        candidate = Path(raw)
+        if candidate.is_file():
+            return str(candidate)
+        return shutil.which(raw, path=_augmented_agy_path())
+    return _which_without_cwd(raw, path=_augmented_agy_path())
 
 
 def _resolve_shinobu_command(shinobu_bin: str | None) -> list[str]:
     if shinobu_bin is not None and str(shinobu_bin).strip():
         raw = str(shinobu_bin).strip()
-        candidate = Path(raw)
-        if candidate.is_file():
-            return [str(candidate)]
-        found = shutil.which(raw)
+        if _has_explicit_path(raw):
+            candidate = Path(raw)
+            if candidate.is_file():
+                return [str(candidate)]
+            found_explicit = shutil.which(raw)
+            return [found_explicit] if found_explicit else [raw]
+        found = _which_without_cwd(raw)
         return [found] if found else [raw]
 
-    found = shutil.which("shinobu")
+    found = _which_without_cwd("shinobu")
     if found:
         return [found]
     return [sys.executable, "-m", "shinobu_core"]
@@ -295,9 +363,9 @@ def register_shinobu_onto_agy(
     clean_token = str(bearer_token).strip() if bearer_token is not None else ""
 
     if unregister:
-        command = [agy_exe, "mcp", "remove", clean_name]
+        exec_command = [agy_exe, "mcp", "remove", clean_name]
     elif clean_remote_url:
-        command = [
+        exec_command = [
             agy_exe,
             "mcp",
             "add",
@@ -312,7 +380,16 @@ def register_shinobu_onto_agy(
         if home is not None:
             cmd_args.extend(["--home", str(Path(home))])
         cmd_args.append("mcp-serve")
-        command = [agy_exe, "mcp", "add", clean_name, *cmd_args]
+        exec_command = [agy_exe, "mcp", "add", clean_name, *cmd_args]
+
+    if clean_token and clean_remote_url and not unregister:
+        auth_header = f"Authorization: Bearer {clean_token}"
+        command = [
+            "Authorization: Bearer ***" if arg == auth_header else arg
+            for arg in exec_command
+        ]
+    else:
+        command = list(exec_command)
 
     if agy_path is None:
         return {
@@ -346,7 +423,7 @@ def register_shinobu_onto_agy(
 
     try:
         proc = subprocess.run(
-            command,
+            exec_command,
             capture_output=True,
             text=True,
             encoding="utf-8",

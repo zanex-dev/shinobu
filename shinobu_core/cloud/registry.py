@@ -25,6 +25,26 @@ def _normalize_capabilities(capabilities: Iterable[str] | str) -> tuple[str, ...
     return tuple(result)
 
 
+def _validate_worker_base_url(base_url: Any) -> str:
+    from urllib.parse import urlsplit
+
+    if not isinstance(base_url, str):
+        raise ValueError("WorkerRecord.base_url must be a valid http/https URL")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in base_url):
+        raise ValueError("WorkerRecord.base_url must not contain control characters")
+    raw = base_url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError("WorkerRecord.base_url must be a valid http/https URL")
+    parsed = urlsplit(raw)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError("WorkerRecord.base_url has an invalid port") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError("WorkerRecord.base_url must use http or https scheme with a non-empty host")
+    return raw.rstrip("/")
+
+
 @dataclass
 class WorkerRecord:
     """Metadata and liveness record for a hot-pluggable compute or edge worker."""
@@ -35,23 +55,28 @@ class WorkerRecord:
     capabilities: tuple[str, ...] = ()
     token: str = ""
     ttl_sec: float = 45.0
-    last_seen: float = field(default_factory=time.time)
+    last_seen: float | None = None
     meta: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
+        import math
+
         if not isinstance(self.worker_id, str) or not self.worker_id.strip():
             raise ValueError("WorkerRecord.worker_id must be a non-empty string")
         if not isinstance(self.role, str) or not self.role.strip():
             raise ValueError("WorkerRecord.role must be a non-empty string")
         self.worker_id = self.worker_id.strip()
         self.role = self.role.strip()
-        self.base_url = str(self.base_url).strip().rstrip("/")
+        self.base_url = _validate_worker_base_url(self.base_url)
         self.capabilities = _normalize_capabilities(self.capabilities)
         self.token = str(self.token)
         self.ttl_sec = float(self.ttl_sec)
-        if self.ttl_sec <= 0:
-            raise ValueError("WorkerRecord.ttl_sec must be greater than 0")
-        self.last_seen = float(self.last_seen)
+        if not math.isfinite(self.ttl_sec) or self.ttl_sec <= 0:
+            raise ValueError("WorkerRecord.ttl_sec must be a finite number greater than 0")
+        if self.last_seen is not None:
+            self.last_seen = float(self.last_seen)
+            if not math.isfinite(self.last_seen):
+                raise ValueError("WorkerRecord.last_seen must be a finite number or None")
         self.meta = dict(self.meta) if isinstance(self.meta, Mapping) else {}
 
     def has_capability(self, capability: str) -> bool:
@@ -61,7 +86,8 @@ class WorkerRecord:
     def is_expired(self, now: float | None = None) -> bool:
         """Return True when the worker has exceeded its heartbeat TTL."""
         current = time.time() if now is None else float(now)
-        return (current - self.last_seen) >= self.ttl_sec
+        seen = current if self.last_seen is None else self.last_seen
+        return (current - seen) >= self.ttl_sec
 
     def to_dict(
         self,
@@ -71,6 +97,7 @@ class WorkerRecord:
     ) -> dict[str, Any]:
         """Serialize worker status into a JSON-compatible dictionary."""
         current = time.time() if now is None else float(now)
+        seen = current if self.last_seen is None else self.last_seen
         expired = self.is_expired(current)
         data: dict[str, Any] = {
             "worker_id": self.worker_id,
@@ -79,8 +106,8 @@ class WorkerRecord:
             "capabilities": list(self.capabilities),
             "has_token": bool(self.token),
             "ttl_sec": self.ttl_sec,
-            "last_seen": self.last_seen,
-            "age_sec": max(0.0, current - self.last_seen),
+            "last_seen": seen,
+            "age_sec": max(0.0, current - seen),
             "online": not expired,
             "expired": expired,
             "meta": dict(self.meta),
@@ -123,7 +150,7 @@ class WorkerRegistry:
         if not isinstance(record, WorkerRecord):
             raise TypeError("record must be a WorkerRecord instance")
         now = self._clock()
-        last_seen = record.last_seen if record.last_seen > 0 else now
+        last_seen = now if (record.last_seen is None or record.last_seen <= 0) else record.last_seen
         stored = replace(record, last_seen=last_seen, meta=dict(record.meta))
         with self._lock:
             self._workers[stored.worker_id] = stored

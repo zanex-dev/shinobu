@@ -125,12 +125,23 @@ def _parse_iso_dt(value: str) -> datetime | None:
         return None
 
 
+def _assume_local_tz(dt: datetime) -> datetime:
+    try:
+        return dt.astimezone()
+    except (OSError, OverflowError, ValueError):
+        return dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
+
+
 def _is_due(trigger_at: str, now_iso: str) -> bool:
     dt_trigger = _parse_iso_dt(trigger_at)
     dt_now = _parse_iso_dt(now_iso)
     if dt_trigger is not None and dt_now is not None:
-        if (dt_trigger.tzinfo is not None) == (dt_now.tzinfo is not None):
-            return dt_trigger <= dt_now
+        if (dt_trigger.tzinfo is None) != (dt_now.tzinfo is None):
+            if dt_trigger.tzinfo is None:
+                dt_trigger = _assume_local_tz(dt_trigger)
+            else:
+                dt_now = _assume_local_tz(dt_now)
+        return dt_trigger <= dt_now
     return trigger_at <= now_iso
 
 

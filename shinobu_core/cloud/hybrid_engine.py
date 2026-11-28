@@ -14,8 +14,14 @@ import urllib.parse
 import urllib.request
 
 from shinobu_core.cloud.registry import WorkerRecord, WorkerRegistry
-from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.protocol.engine import EngineAdapter, ToolSpec, TurnChunk, TurnRequest
+
+
+def normalize_reasoning_effort(level: str | None) -> str:
+    """Lazy proxy avoiding circular import with `shinobu_core.engines`."""
+    from shinobu_core.engines.openai_compat import normalize_reasoning_effort as _normalize
+
+    return _normalize(level)
 
 logger = logging.getLogger(__name__)
 

@@ -611,7 +611,10 @@ class TelegramBotBridge:
         except ValueError:
             return raw
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            try:
+                dt = dt.astimezone()
+            except (OSError, OverflowError, ValueError):
+                dt = dt.replace(tzinfo=datetime.now().astimezone().tzinfo)
         return dt.astimezone(self._tz).strftime("%Y-%m-%d %H:%M")
 
     def _format_remind_list(self, raw: Any) -> str:
@@ -1187,6 +1190,16 @@ class TelegramBotBridge:
                     },
                 )
                 updated_message = True
+            except TelegramApiError as exc:
+                if "message is not modified" in str(exc).lower():
+                    updated_message = True
+                else:
+                    updated_message = False
+                    logger.warning(
+                        "approval callback editMessageText failed (message_id=%s): %s",
+                        message_id,
+                        self._redact_text(str(exc)),
+                    )
             except Exception as exc:
                 if "message is not modified" in str(exc).lower():
                     updated_message = True
@@ -1454,7 +1467,12 @@ class TelegramBotBridge:
                 updated_message = True
             except TelegramApiError as exc:
                 if "message is not modified" not in str(exc).lower():
-                    raise
+                    updated_message = False
+                    logger.warning(
+                        "brain callback editMessageText failed (message_id=%s): %s",
+                        message_id,
+                        self._redact_text(str(exc)),
+                    )
         else:
             self._send_brain_panel(new_text, include_keyboard=True)
 
@@ -1717,7 +1735,12 @@ class TelegramBotBridge:
                 updated_message = True
             except TelegramApiError as exc:
                 if "message is not modified" not in str(exc).lower():
-                    raise
+                    updated_message = False
+                    logger.warning(
+                        "think callback editMessageText failed (message_id=%s): %s",
+                        message_id,
+                        self._redact_text(str(exc)),
+                    )
         else:
             self._send_think_panel(new_text, include_keyboard=True)
 
@@ -2221,12 +2244,34 @@ class TelegramBotBridge:
                     notice = f"⚠️ 快速归档失败：{err}"
             elif self._on_sleep is not None:
                 try:
-                    self._on_sleep()
-                    toast_text = "🆕 已归档旧对话，下条消息开启新对话"
-                    notice = "🆕 已归档旧对话，下条消息开启新对话。"
+                    raw_sleep = self._on_sleep()
+                    if raw_sleep is None:
+                        toast_text = "当前无活跃对话可归档"
+                        notice = "ℹ️ 当前没有活跃对话需要归档，下条消息自动开启新对话。"
+                    elif isinstance(raw_sleep, dict):
+                        st = str(raw_sleep.get("status") or "").strip().lower()
+                        if raw_sleep.get("ok") is False:
+                            action_ok = False
+                            err = self._redact_text(
+                                str(raw_sleep.get("error") or raw_sleep.get("message") or "未知错误")
+                            )
+                            toast_text = f"归档失败：{err[:100]}"
+                            notice = f"⚠️ 归档失败：{err}"
+                        elif st == "idle":
+                            toast_text = "当前无活跃对话可归档"
+                            notice = str(raw_sleep.get("message") or "").strip() or (
+                                "ℹ️ 当前没有活跃对话需要归档，下条消息自动开启新对话。"
+                            )
+                        else:
+                            toast_text = "🆕 已归档旧对话，下条消息开启新对话"
+                            notice = "🆕 已归档旧对话，下条消息开启新对话。"
+                    else:
+                        toast_text = "🆕 已归档旧对话，下条消息开启新对话"
+                        notice = "🆕 已归档旧对话，下条消息开启新对话。"
                 except Exception as exc:
                     action_ok = False
                     err = self._redact_text(str(exc))
+                    logger.warning("session:new fallback sleep callback failed: %s", err)
                     toast_text = f"归档失败：{err[:100]}"
                     notice = f"⚠️ 归档失败：{err}"
             else:
@@ -2275,7 +2320,12 @@ class TelegramBotBridge:
                 updated_message = True
             except TelegramApiError as exc:
                 if "message is not modified" not in str(exc).lower():
-                    raise
+                    updated_message = False
+                    logger.warning(
+                        "session callback editMessageText failed (message_id=%s): %s",
+                        message_id,
+                        self._redact_text(str(exc)),
+                    )
         else:
             self._send_session_panel(new_text, include_keyboard=True)
 
@@ -2453,22 +2503,38 @@ class TelegramBotBridge:
         cmd, args = _parse_command(text)
 
         if cmd == "/status":
-            status_text = _format_status_response(self._on_status())
+            try:
+                status_text = _format_status_response(self._on_status())
+                ok = True
+            except Exception as exc:
+                ok = False
+                err = self._redact_text(str(exc))
+                logger.warning("/status command failed: %s", err)
+                status_text = f"⚠️ 获取状态失败：{err}"
             self.push_text(status_text)
             return {
                 "allowed": True,
                 "handled": True,
                 "action": "command_status",
+                "ok": ok,
                 "reply": status_text,
             }
 
         if cmd == "/nodes":
-            nodes_text = _format_nodes_response(self._on_nodes())
+            try:
+                nodes_text = _format_nodes_response(self._on_nodes())
+                ok = True
+            except Exception as exc:
+                ok = False
+                err = self._redact_text(str(exc))
+                logger.warning("/nodes command failed: %s", err)
+                nodes_text = f"⚠️ 获取节点列表失败：{err}"
             self.push_text(nodes_text)
             return {
                 "allowed": True,
                 "handled": True,
                 "action": "command_nodes",
+                "ok": ok,
                 "reply": nodes_text,
             }
 

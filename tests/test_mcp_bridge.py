@@ -827,5 +827,232 @@ class TestOutboundMcpServer(unittest.TestCase):
                 httpd.server_close()
 
 
+class TestMcpReconnectAndFraming(unittest.TestCase):
+    """Regression tests for MCP daemon auto-rediscovery and dual framing."""
+
+    @staticmethod
+    def _encode_cl_frame(payload: dict[str, Any], *, with_content_type: bool = False) -> bytes:
+        body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        prefix = (
+            "Content-Type: application/vscode-jsonrpc; charset=utf-8\r\n"
+            if with_content_type
+            else ""
+        )
+        header = f"{prefix}Content-Length: {len(body)}\r\n\r\n".encode("ascii")
+        return header + body
+
+    @staticmethod
+    def _decode_cl_frames(raw: bytes) -> list[dict[str, Any]]:
+        frames: list[dict[str, Any]] = []
+        buf = io.BytesIO(raw)
+        while True:
+            header_line = buf.readline()
+            if not header_line:
+                break
+            headers: dict[str, str] = {}
+            while header_line and header_line.strip():
+                k, v = header_line.decode("ascii").split(":", 1)
+                headers[k.strip().lower()] = v.strip()
+                header_line = buf.readline()
+            length = int(headers["content-length"])
+            body = buf.read(length)
+            assert len(body) == length
+            frames.append(json.loads(body.decode("utf-8")))
+        return frames
+
+    def test_auto_rediscover_on_401_403_and_connection_error(self) -> None:
+        from unittest import mock
+
+        from shinobu_core.mcp.server import (
+            DaemonBackendError,
+            LoopbackDaemonBackend,
+            McpStdioServer,
+        )
+
+        class _StubClient:
+            def __init__(self, tag: str, fail_status: int | None = -1) -> None:
+                self.tag = tag
+                self.fail_status = fail_status
+                self.calls = 0
+
+            def get_state(self) -> dict[str, Any]:
+                self.calls += 1
+                if self.fail_status != -1:
+                    raise DaemonBackendError(
+                        f"fail:{self.tag}",
+                        status=self.fail_status,
+                        retryable=(self.fail_status is None),
+                    )
+                return {"state": "idle", "tag": self.tag}
+
+        for fail_status in (401, 403, None):
+            with self.subTest(fail_status=fail_status):
+                old_client = _StubClient("v1", fail_status=-1)
+                new_client = _StubClient("v2", fail_status=-1)
+                with mock.patch.object(
+                    LoopbackDaemonBackend,
+                    "from_home",
+                    side_effect=[old_client, new_client],
+                ) as mock_from_home:
+                    server = McpStdioServer(home=Path("dummy-home"))
+                    req = {
+                        "jsonrpc": "2.0",
+                        "id": 1,
+                        "method": "tools/call",
+                        "params": {"name": "shinobu_state", "arguments": {}},
+                    }
+                    first = server.handle_message(req)
+                    assert first is not None
+                    self.assertFalse(first["result"]["isError"])
+                    self.assertEqual(
+                        json.loads(first["result"]["content"][0]["text"])["tag"],
+                        "v1",
+                    )
+                    self.assertEqual(mock_from_home.call_count, 1)
+
+                    # Simulate daemon restart rotating token/port on cached client.
+                    old_client.fail_status = fail_status
+                    second = server.handle_message({**req, "id": 2})
+                    assert second is not None
+                    self.assertFalse(second["result"]["isError"])
+                    self.assertEqual(
+                        json.loads(second["result"]["content"][0]["text"])["tag"],
+                        "v2",
+                    )
+                    self.assertEqual(mock_from_home.call_count, 2)
+                    self.assertEqual(new_client.calls, 1)
+
+    def test_no_rediscover_for_non_auth_error_or_injected_client(self) -> None:
+        from unittest import mock
+
+        from shinobu_core.mcp.server import (
+            DaemonBackendError,
+            LoopbackDaemonBackend,
+            McpStdioServer,
+        )
+
+        class _ErrClient:
+            def __init__(self, status: int | None) -> None:
+                self.status = status
+
+            def get_state(self) -> dict[str, Any]:
+                raise DaemonBackendError("err", status=self.status)
+
+        req = {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "shinobu_state", "arguments": {}},
+        }
+
+        with mock.patch.object(
+            LoopbackDaemonBackend,
+            "from_home",
+            return_value=_ErrClient(500),
+        ) as mock_from_home:
+            server = McpStdioServer(home=Path("dummy-home"))
+            resp = server.handle_message(req)
+            assert resp is not None
+            self.assertTrue(resp["result"]["isError"])
+            self.assertEqual(mock_from_home.call_count, 1)
+
+        with mock.patch.object(LoopbackDaemonBackend, "from_home") as mock_from_home:
+            injected_server = McpStdioServer(client=_ErrClient(401))
+            resp = injected_server.handle_message(req)
+            assert resp is not None
+            self.assertTrue(resp["result"]["isError"])
+            self.assertEqual(mock_from_home.call_count, 0)
+
+    def test_dual_framing_content_length_bytes_text_and_ndjson(self) -> None:
+        class _MiniClient:
+            def bubble(
+                self,
+                text: str,
+                *,
+                mood: str | None = None,
+                duration_sec: float | None = None,
+            ) -> dict[str, Any]:
+                return {"ok": True, "echo": text}
+
+        req1 = {"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {}}
+        req2 = {
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "shinobu_bubble",
+                "arguments": {"text": "想要甜甜圈🍩"},
+            },
+        }
+
+        # 1. Binary stream with Content-Length frames (including Content-Type + UTF-8 multibyte).
+        raw_in = self._encode_cl_frame(req1, with_content_type=True) + self._encode_cl_frame(req2)
+        out_bytes = io.BytesIO()
+        rc = run_mcp_stdio_server(
+            stdin=io.BytesIO(raw_in),
+            stdout=out_bytes,
+            client=_MiniClient(),
+        )
+        self.assertEqual(rc, 0)
+        decoded = self._decode_cl_frames(out_bytes.getvalue())
+        self.assertEqual(len(decoded), 2)
+        self.assertEqual(decoded[0]["id"], 1)
+        self.assertEqual(
+            json.loads(decoded[1]["result"]["content"][0]["text"])["echo"],
+            "想要甜甜圈🍩",
+        )
+
+        # 2. Text stream with Content-Length frames containing multibyte UTF-8 characters.
+        text_in = io.StringIO(raw_in.decode("utf-8"))
+        text_out = io.StringIO()
+        rc_text = run_mcp_stdio_server(
+            stdin=text_in,
+            stdout=text_out,
+            client=_MiniClient(),
+        )
+        self.assertEqual(rc_text, 0)
+        decoded_text = self._decode_cl_frames(text_out.getvalue().encode("utf-8"))
+        self.assertEqual(len(decoded_text), 2)
+        self.assertEqual(
+            json.loads(decoded_text[1]["result"]["content"][0]["text"])["echo"],
+            "想要甜甜圈🍩",
+        )
+
+        # 3. Mixed NDJSON + Content-Length replies match each incoming frame style.
+        mixed_in = io.BytesIO(
+            (json.dumps(req1, separators=(",", ":")) + "\n").encode("utf-8")
+            + self._encode_cl_frame(req2)
+        )
+        mixed_out = io.BytesIO()
+        rc_mixed = run_mcp_stdio_server(
+            stdin=mixed_in,
+            stdout=mixed_out,
+            client=_MiniClient(),
+        )
+        self.assertEqual(rc_mixed, 0)
+        out_buf = io.BytesIO(mixed_out.getvalue())
+        first_line = out_buf.readline().decode("utf-8")
+        self.assertEqual(json.loads(first_line)["id"], 1)
+        rest_frames = self._decode_cl_frames(out_buf.read())
+        self.assertEqual(len(rest_frames), 1)
+        self.assertEqual(rest_frames[0]["id"], 2)
+
+    def test_content_length_frame_exceeding_max_frame_bytes_is_rejected(self) -> None:
+        from shinobu_core.mcp.server import JSONRPC_PARSE_ERROR, MAX_FRAME_BYTES
+
+        oversized = f"Content-Length: {MAX_FRAME_BYTES + 1}\r\n\r\n".encode("ascii")
+        out_bytes = io.BytesIO()
+        rc = run_mcp_stdio_server(
+            stdin=io.BytesIO(oversized),
+            stdout=out_bytes,
+            client=object(),
+        )
+        self.assertEqual(rc, 0)
+        decoded = self._decode_cl_frames(out_bytes.getvalue())
+        self.assertEqual(len(decoded), 1)
+        self.assertEqual(decoded[0]["error"]["code"], JSONRPC_PARSE_ERROR)
+        self.assertIn("MAX_FRAME_BYTES", decoded[0]["error"]["message"])
+
+
 if __name__ == "__main__":
     unittest.main()

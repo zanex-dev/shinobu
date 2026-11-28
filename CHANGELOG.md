@@ -6,6 +6,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.3.0] - 2026-11-29 — Tri-System Cognitive Runtime Unification & Adversarial Security Hardening
+
+Breaks down the runtime isolation wall between **`shinobu-core`**, **`reiji-maigo` (零时迷子)**, and **`rasen-fuukin` (螺旋风琴)** while preserving **zero hard cross-dependencies (`dependencies = []`)** and a **100% locked `L0` Prompt KV Cache**, alongside full-stack adversarial security and concurrency hardening.
+
+### Tri-System Runtime Unification (`Shinobu × Reiji-Maigo × Rasen-Fuukin`)
+- **Zero-`L0`-Pollution `before_turn` Tail Context Injection (`shinobu_core/runtime/orchestrator.py`)**:
+  - Wired `before_turn` hook emission across synchronous and streaming turns so mounted cognitive plugins (`reiji-maigo` working-memory recall and `rasen-fuukin` contextual whispers) append transient context strictly at the **tail of the message sequence** without mutating the frozen `L0` system prompt prefix.
+- **Plugin Tool Superseding, Curation Lifecycle Hooks & Clean Shutdown (`shinobu_core/core/kernel.py`, `memory/consolidator.py`, `server/daemon.py`)**:
+  - Added deterministic tool-name deduplication and legacy built-in memory tool superseding when external cognitive wings mount via `entry_points("shinobu.plugins")`.
+  - Emitted `episode_archived` alongside `episode_consolidated` to trigger background bitemporal memory curation and prospective intention sync automatically, and added `ShinobuKernel.close()` lifecycle teardown across daemon and CLI runtimes.
+
+### Security, Sandbox & Concurrency Hardening
+- **Cloud Approval Gate & Windows Root-Relative Sandbox Defense (`shinobu_core/cloud/approval.py`, `sandbox.py`, `edge_node.py`)**:
+  - Downgraded `<` / `<(...)` / `>(...)` process-substitution and input-redirection constructs out of `L0`, blocked inline split-flag `rm` invocations targeting critical OS roots at `L2`, tightened `_is_win_root_relative_path` against parenthesized/spaced Windows root-relative path escapes while preserving regex word-boundary escapes, validated `math.isfinite()` on all execution/approval timeouts (`HTTP 400`), and caught invalid `reasoning_effort` values on `/node/turn` (`HTTP 400`).
+- **Subprocess `CWD` Hijack Immunity, Bearer Redaction & MCP Client Resilience (`shinobu_core/mcp/client.py`, `mcp/community.py`)**:
+  - Eliminated Windows/POSIX current-working-directory (`CWD`) binary hijacking via `_which_without_cwd` resolution, redacted `Authorization: Bearer ***` in `register_shinobu_onto_agy()` return payloads, switched `_atomic_write_json()` to same-directory `NamedTemporaryFile` + `os.replace()`, and hardened `McpStdioClient` with `is_alive` auto-reconnect, lock-serialized `stdin` close, and strict JSON-RPC ID validation.
+- **Worker Monotonic TTL, Private-LAN TTS Guard & Streaming Tail Integrity (`cloud/registry.py`, `tts_router.py`, `tts_gateway.py`, `telegram_bridge.py`, `ui/web_console.py`, `ui/client.py`, `runtime/state_machine.py`)**:
+  - Fixed `WorkerRecord` `http/https` scheme & `NaN/Inf` validation plus unified monotonic clock registration, enforced `http/https` checks in `tts_router.py` before forwarding credentials, aligned `EdgeTTSHandler` Host validation with configured private-LAN `bind_host` and atomic upstream config writes, hardened Telegram callback/command error isolation, restored `idle` state on `GeneratorExit` stream cancellation, and flushed trailing UTF-8 / SSE frames cleanly at EOF.
+- **Verification**: Expanded dual-mode (`SHINOBU_DISABLE_PLUGINS=1` bare kernel and `=0` plugin-mounted) and clean-room gate suites to **`412/412` passing tests**.
+
+---
+
 ## [1.2.0] - 2026-11-26
 
 Preserves the strict zero-dependency core (`dependencies = []`) while introducing the dual-backend adaptive thinking complexity classifier with per-episode monotonic ratchet, 30-minute zero-token idle auto-archiving, hardened `agy_cli` workspace/permission controls, and cloud-edge UX & CI refinements.

@@ -1818,52 +1818,67 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
           let assembled = "";
           let hadError = false;
 
+          const processSseBlock = (block) => {
+            if (!block || !block.trim()) return;
+            let evName = "";
+            const dataLines = [];
+            for (const line of block.split(/\r?\n/)) {
+              if (line.startsWith("event:")) {
+                evName = line.slice(6).trim();
+              } else if (line.startsWith("data:")) {
+                dataLines.push(line.slice(5).trim());
+              }
+            }
+            if (dataLines.length === 0) return;
+            let parsed = {};
+            try { parsed = JSON.parse(dataLines.join("\n")); } catch (_e) { return; }
+            const kind = parsed.kind || evName;
+            const payload = parsed.payload || {};
+
+            if (kind === "token_delta") {
+              const delta = payload.delta || "";
+              assembled += delta;
+              assistantBody.dataset.rawText = assembled;
+              assistantBody.textContent = assembled;
+              $("chat-log").scrollTop = $("chat-log").scrollHeight;
+            } else if (kind === "done") {
+              if (!assembled && payload.text) {
+                assembled = String(payload.text);
+              }
+              if (assembled) {
+                assistantBody.dataset.rawText = assembled;
+                setMessageContent(assistantBody, assembled, true);
+              }
+              if (parsed.episode_id) {
+                updateStateDisplay(null, null, parsed.episode_id);
+              }
+            } else if (kind === "error") {
+              hadError = true;
+              assistantBody.dataset.rawText = "";
+              assistantBody.textContent = "[错误] " + (payload.error || "未知错误");
+            }
+          };
+
           while (true) {
             const { value, done } = await reader.read();
-            if (done) break;
+            if (done) {
+              if (value) buffer += decoder.decode(value, { stream: true });
+              buffer += decoder.decode();
+              if (buffer.trim()) {
+                for (const tailBlock of buffer.split(/\r?\n\r?\n/)) {
+                  processSseBlock(tailBlock);
+                }
+              }
+              buffer = "";
+              break;
+            }
             buffer += decoder.decode(value, { stream: true });
 
             const blocks = buffer.split(/\r?\n\r?\n/);
             buffer = blocks.pop() || "";
 
             for (const block of blocks) {
-              let evName = "";
-              const dataLines = [];
-              for (const line of block.split(/\r?\n/)) {
-                if (line.startsWith("event:")) {
-                  evName = line.slice(6).trim();
-                } else if (line.startsWith("data:")) {
-                  dataLines.push(line.slice(5).trim());
-                }
-              }
-              if (dataLines.length === 0) continue;
-              let parsed = {};
-              try { parsed = JSON.parse(dataLines.join("\n")); } catch (_e) { continue; }
-              const kind = parsed.kind || evName;
-              const payload = parsed.payload || {};
-
-              if (kind === "token_delta") {
-                const delta = payload.delta || "";
-                assembled += delta;
-                assistantBody.dataset.rawText = assembled;
-                assistantBody.textContent = assembled;
-                $("chat-log").scrollTop = $("chat-log").scrollHeight;
-              } else if (kind === "done") {
-                if (!assembled && payload.text) {
-                  assembled = String(payload.text);
-                }
-                if (assembled) {
-                  assistantBody.dataset.rawText = assembled;
-                  setMessageContent(assistantBody, assembled, true);
-                }
-                if (parsed.episode_id) {
-                  updateStateDisplay(null, null, parsed.episode_id);
-                }
-              } else if (kind === "error") {
-                hadError = true;
-                assistantBody.dataset.rawText = "";
-                assistantBody.textContent = "[错误] " + (payload.error || "未知错误");
-              }
+              processSseBlock(block);
             }
           }
           if (!hadError) {
@@ -2561,11 +2576,41 @@ _CONSOLE_HTML = r"""<!DOCTYPE html>
           statusEl.textContent = "支持运行时热切：选择预设或输入自定义模型名后点击应用。";
         }
 
+        function formatLastRoute(val) {
+          if (val === null || val === undefined) return "";
+          if (typeof val === "string") return val.trim();
+          if (typeof val === "number" || typeof val === "boolean") return String(val);
+          if (Array.isArray(val)) return val.map(formatLastRoute).filter(Boolean).join(", ");
+          if (typeof val === "object") {
+            const parts = [];
+            const route = val.route !== undefined && val.route !== null ? String(val.route).trim() : "";
+            const engine = val.engine !== undefined && val.engine !== null ? String(val.engine).trim() : "";
+            const reason = val.reason !== undefined && val.reason !== null ? String(val.reason).trim() : "";
+            const mode = val.mode !== undefined && val.mode !== null ? String(val.mode).trim() : "";
+            if (route) parts.push(route);
+            if (engine && engine !== route) parts.push(engine);
+            if (!parts.length && mode) parts.push(mode);
+            let text = parts.join(" / ");
+            if (reason) {
+              text = text ? text + "（" + reason + "）" : reason;
+            }
+            if (text) return text;
+            try {
+              const fallback = JSON.stringify(val);
+              return fallback && fallback !== "{}" ? fallback : "";
+            } catch (_e) {
+              return "";
+            }
+          }
+          return "";
+        }
+
         const routeMode = String(data.route_mode || "auto").toLowerCase();
         const canRoute = data.supports_route_switch !== false;
         const brainWorkers = data.online_brain_workers;
         const routeDetails = ["当前：" + routeMode];
-        if (data.last_route) routeDetails.push("上次命中：" + data.last_route);
+        const lastRouteText = formatLastRoute(data.last_route);
+        if (lastRouteText) routeDetails.push("上次命中：" + lastRouteText);
         if (brainWorkers !== undefined && brainWorkers !== null) {
           const workerCount = Array.isArray(brainWorkers) ? brainWorkers.length : Number(brainWorkers);
           if (Number.isFinite(workerCount)) routeDetails.push("在线算力节点：" + workerCount);

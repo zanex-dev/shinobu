@@ -34,6 +34,8 @@ JSONRPC_METHOD_NOT_FOUND = -32601
 JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 
+MAX_FRAME_BYTES = 8 * 1024 * 1024
+
 
 class DaemonBackendError(RuntimeError):
     """Raised when the local Shinobu loopback daemon cannot be reached or returns an error."""
@@ -44,10 +46,12 @@ class DaemonBackendError(RuntimeError):
         *,
         status: int | None = None,
         detail: Any = None,
+        retryable: bool = False,
     ) -> None:
         super().__init__(message)
         self.status = status
         self.detail = detail
+        self.retryable = bool(retryable)
 
 
 @runtime_checkable
@@ -114,7 +118,8 @@ class LoopbackDaemonBackend:
         endpoint = discover_endpoint(home, timeout=min(2.0, max(0.5, float(timeout))))
         if endpoint is None:
             raise DaemonBackendError(
-                "Shinobu daemon is not running or runtime/endpoint.json is unavailable"
+                "Shinobu daemon is not running or runtime/endpoint.json is unavailable",
+                retryable=True,
             )
         return cls(
             url=str(endpoint["url"]),
@@ -165,8 +170,13 @@ class LoopbackDaemonBackend:
                 detail=detail,
             ) from exc
         except (urllib_error.URLError, TimeoutError, OSError) as exc:
+            is_refused = isinstance(exc, ConnectionRefusedError) or (
+                isinstance(exc, urllib_error.URLError)
+                and isinstance(exc.reason, ConnectionRefusedError)
+            )
             raise DaemonBackendError(
-                f"Failed to reach Shinobu daemon at {full_url}: {exc}"
+                f"Failed to reach Shinobu daemon at {full_url}: {exc}",
+                retryable=is_refused,
             ) from exc
 
         if not raw.strip():
@@ -438,6 +448,16 @@ class McpStdioServer:
         return self._resolved_client
 
     def _dispatch_tool(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
+        try:
+            return self._dispatch_tool_once(name, arguments)
+        except DaemonBackendError as exc:
+            if self._injected_client is None and (exc.status in (401, 403) or exc.retryable):
+                self._resolved_client = None
+                self._get_client()
+                return self._dispatch_tool_once(name, arguments)
+            raise
+
+    def _dispatch_tool_once(self, name: str, arguments: dict[str, Any]) -> dict[str, Any]:
         client = self._get_client()
 
         if name == "shinobu_bubble":
@@ -655,6 +675,69 @@ def _write_json_line(stream: Any, payload: dict[str, Any]) -> None:
     stream.flush()
 
 
+def _write_content_length_frame(stream: Any, payload: dict[str, Any]) -> None:
+    body_bytes = json.dumps(
+        payload, ensure_ascii=False, separators=(",", ":")
+    ).encode("utf-8")
+    header = f"Content-Length: {len(body_bytes)}\r\n\r\n"
+    frame_bytes = header.encode("ascii") + body_bytes
+    try:
+        stream.write(frame_bytes)
+    except TypeError:
+        stream.write(header + body_bytes.decode("utf-8"))
+    stream.flush()
+
+
+def _write_mcp_frame(
+    stream: Any, payload: dict[str, Any], *, style: str = "ndjson"
+) -> None:
+    if style == "content-length":
+        _write_content_length_frame(stream, payload)
+    else:
+        _write_json_line(stream, payload)
+
+
+def _read_exact_body(stream: Any, byte_length: int, *, is_bytes: bool) -> str | None:
+    """Read exactly `byte_length` UTF-8 bytes from a binary or text stream."""
+    if byte_length == 0:
+        return ""
+    if is_bytes:
+        chunks: list[bytes] = []
+        remaining = byte_length
+        while remaining > 0:
+            chunk = stream.read(remaining)
+            if not chunk:
+                return None
+            chunk_bytes = (
+                chunk.encode("utf-8") if isinstance(chunk, str) else bytes(chunk)
+            )
+            chunks.append(chunk_bytes)
+            remaining -= len(chunk_bytes)
+        return b"".join(chunks).decode("utf-8", errors="replace")
+
+    text_chunks: list[str] = []
+    remaining = byte_length
+    while remaining > 0:
+        step = max(1, remaining // 4)
+        chunk = stream.read(step)
+        if not chunk:
+            return None
+        if isinstance(chunk, (bytes, bytearray)):
+            chunk_str = chunk.decode("utf-8", errors="replace")
+            chunk_len = len(chunk)
+        else:
+            chunk_str = str(chunk)
+            chunk_len = len(chunk_str.encode("utf-8"))
+        text_chunks.append(chunk_str)
+        remaining -= chunk_len
+    return "".join(text_chunks)
+
+
+def _is_header_start(stripped: str) -> bool:
+    lower = stripped.lower()
+    return lower.startswith("content-length:") or lower.startswith("content-type:")
+
+
 def run_mcp_stdio_server(
     home: Path | str | None = None,
     *,
@@ -672,17 +755,113 @@ def run_mcp_stdio_server(
         raw_line = in_stream.readline()
         if not raw_line:
             break
-        if isinstance(raw_line, (bytes, bytearray)):
+        is_bytes = isinstance(raw_line, (bytes, bytearray))
+        if is_bytes:
             line = raw_line.decode("utf-8", errors="replace").strip()
         else:
             line = str(raw_line).strip()
         if not line:
             continue
 
+        frame_style = "ndjson"
+        payload_text = line
+
+        if _is_header_start(line):
+            frame_style = "content-length"
+            headers: dict[str, str] = {}
+            header_line = line
+            eof_in_headers = False
+            while True:
+                if ":" in header_line:
+                    h_name, h_val = header_line.split(":", 1)
+                    headers[h_name.strip().lower()] = h_val.strip()
+                next_raw = in_stream.readline()
+                if not next_raw:
+                    eof_in_headers = True
+                    break
+                next_text = (
+                    next_raw.decode("utf-8", errors="replace").strip()
+                    if isinstance(next_raw, (bytes, bytearray))
+                    else str(next_raw).strip()
+                )
+                if not next_text:
+                    break
+                header_line = next_text
+
+            if eof_in_headers:
+                break
+
+            raw_len = headers.get("content-length")
+            try:
+                content_length = int(raw_len) if raw_len is not None else -1
+            except ValueError:
+                content_length = -1
+
+            if content_length < 0:
+                _write_mcp_frame(
+                    out_stream,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": JSONRPC_PARSE_ERROR,
+                            "message": "Parse error: invalid Content-Length header",
+                        },
+                    },
+                    style=frame_style,
+                )
+                continue
+
+            if content_length > MAX_FRAME_BYTES:
+                _write_mcp_frame(
+                    out_stream,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": JSONRPC_PARSE_ERROR,
+                            "message": (
+                                f"Parse error: frame size {content_length} exceeds "
+                                f"MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                            ),
+                        },
+                    },
+                    style=frame_style,
+                )
+                break
+
+            body_text = _read_exact_body(
+                in_stream, content_length, is_bytes=is_bytes
+            )
+            if body_text is None:
+                break
+            payload_text = body_text
+        else:
+            raw_byte_len = (
+                len(raw_line) if is_bytes else len(str(raw_line).encode("utf-8"))
+            )
+            if raw_byte_len > MAX_FRAME_BYTES:
+                _write_mcp_frame(
+                    out_stream,
+                    {
+                        "jsonrpc": "2.0",
+                        "id": None,
+                        "error": {
+                            "code": JSONRPC_PARSE_ERROR,
+                            "message": (
+                                f"Parse error: frame size {raw_byte_len} exceeds "
+                                f"MAX_FRAME_BYTES ({MAX_FRAME_BYTES})"
+                            ),
+                        },
+                    },
+                    style=frame_style,
+                )
+                continue
+
         try:
-            message = json.loads(line)
+            message = json.loads(payload_text)
         except json.JSONDecodeError as exc:
-            _write_json_line(
+            _write_mcp_frame(
                 out_stream,
                 {
                     "jsonrpc": "2.0",
@@ -692,12 +871,13 @@ def run_mcp_stdio_server(
                         "message": f"Parse error: {exc}",
                     },
                 },
+                style=frame_style,
             )
             continue
 
         response = server.handle_message(message)
         if response is not None:
-            _write_json_line(out_stream, response)
+            _write_mcp_frame(out_stream, response, style=frame_style)
 
     return 0
 

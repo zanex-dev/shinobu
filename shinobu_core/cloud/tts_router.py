@@ -109,14 +109,35 @@ def _header_get_ci(headers: Mapping[str, str], key: str) -> str:
     return ""
 
 
+def _validate_http_url(url: str, *, label: str = "url") -> str:
+    from urllib.parse import urlsplit
+
+    if not isinstance(url, str):
+        raise ValueError(f"{label} must be a valid http/https URL")
+    if any(ord(ch) < 0x20 or ord(ch) == 0x7F for ch in url):
+        raise ValueError(f"{label} must not contain control characters")
+    raw = url.strip()
+    if not raw or any(ch.isspace() for ch in raw):
+        raise ValueError(f"{label} must be a valid http/https URL")
+    parsed = urlsplit(raw)
+    try:
+        _ = parsed.port
+    except ValueError as exc:
+        raise ValueError(f"{label} has an invalid port") from exc
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc or not parsed.hostname:
+        raise ValueError(f"{label} must use http or https scheme with a non-empty host")
+    return raw
+
+
 def _default_http_post(
     url: str,
     headers: Mapping[str, str],
     body: bytes,
     timeout_sec: float,
 ) -> tuple[int, dict[str, str], bytes]:
+    safe_url = _validate_http_url(url, label="tts request url")
     req = urllib.request.Request(
-        url,
+        safe_url,
         data=body,
         headers=dict(headers),
         method="POST",
@@ -189,9 +210,23 @@ class TtsRouter:
         openai_fmt: str,
         default_ct: str,
     ) -> TtsResult:
-        endpoint = _build_speech_endpoint(worker.base_url)
+        try:
+            safe_base_url = _validate_http_url(
+                worker.base_url,
+                label=f"worker {worker.worker_id} base_url",
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
+        endpoint = _build_speech_endpoint(safe_base_url)
         if not endpoint:
             raise RuntimeError(f"worker {worker.worker_id} has empty base_url")
+        try:
+            endpoint = _validate_http_url(
+                endpoint,
+                label=f"worker {worker.worker_id} endpoint",
+            )
+        except ValueError as exc:
+            raise RuntimeError(str(exc)) from exc
 
         headers: dict[str, str] = {"Content-Type": "application/json"}
         if worker.token:

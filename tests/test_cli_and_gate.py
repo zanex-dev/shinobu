@@ -518,6 +518,265 @@ class TestCliAndDualGate(unittest.TestCase):
             self.assertIsNone(cli_info_bad["tool_permission"])
             self.assertIsNone(cli_info_bad["allow_non_workspace_access"])
 
+    def test_cli_module_main_entry(self) -> None:
+        import subprocess
+        import sys
+
+        repo_root = str(Path(__file__).resolve().parents[1])
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "shinobu_core.server.cli",
+                    "--home",
+                    str(home),
+                    "status",
+                    "--json",
+                ],
+                cwd=repo_root,
+                capture_output=True,
+                text=True,
+                check=False,
+            )
+            self.assertEqual(proc.returncode, 0, msg=proc.stderr or proc.stdout)
+            payload = json.loads(proc.stdout)
+            self.assertIsInstance(payload, dict)
+
+    def test_doctor_classifier_not_ready_without_agy_credentials(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            kernel = ShinobuKernel(home=home)
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {
+                        "SHINOBU_API_KEY": "",
+                        "GEMINI_API_KEY": "",
+                        "SHINOBU_AGY_MODE": "gemini",
+                        "SHINOBU_BASE_URL": "",
+                        "SHINOBU_MODEL_PATH": "",
+                        "SHINOBU_CLASSIFIER_ENABLED": "1",
+                        "SHINOBU_CLASSIFIER_BACKEND": "auto",
+                        "SHINOBU_CLASSIFIER_BASE_URL": "",
+                        "SHINOBU_CLASSIFIER_API_KEY": "",
+                        "SHINOBU_CLASSIFIER_MODEL": "",
+                    },
+                    clear=False,
+                ),
+                mock.patch("shinobu_core.server.cli.importlib.util.find_spec", return_value=object()),
+                mock.patch("shinobu_core.server.cli.shutil.which", return_value=None),
+            ):
+                buf = io.StringIO()
+                with contextlib.redirect_stdout(buf):
+                    code = main(["doctor", "--json"], kernel=kernel)
+            self.assertEqual(code, 0)
+            data = json.loads(buf.getvalue())
+            self.assertTrue(data["drivers"]["agy_sdk"]["available"])
+            self.assertFalse(data["drivers"]["agy_sdk"]["ready"])
+            if isinstance(data.get("classifier"), dict):
+                self.assertFalse(data["classifier"]["ready"])
+
+    def test_build_daemon_stop_closes_engine(self) -> None:
+        from shinobu_core.server.cli import build_daemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            kernel = ShinobuKernel(home=home)
+            with mock.patch.dict(os.environ, {"SHINOBU_ENGINE": "mock"}, clear=False):
+                daemon, store = build_daemon(kernel, engine_name="mock", port=0)
+            try:
+                orch = daemon.orchestrator
+                self.assertIsNotNone(orch)
+                close_mock = mock.Mock()
+                orch.engine.close = close_mock  # type: ignore[attr-defined]
+                daemon.stop()
+                close_mock.assert_called_once()
+            finally:
+                store.close()
+                kernel.close()
+
+    def test_build_daemon_daily_briefing_reads_journals_and_legacy_fallback(self) -> None:
+        from shinobu_core.server import cli as cli_mod
+        from shinobu_core.server.cli import build_daemon
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            std_journals = home / "journals"
+            std_journals.mkdir(parents=True, exist_ok=True)
+            std_file = std_journals / "2026-11-28.md"
+            std_file.write_text("# 2026-11-28\n- 标准日记内容进入早安简报\n", encoding="utf-8")
+
+            legacy_journals = home / "memory" / "journals"
+            legacy_journals.mkdir(parents=True, exist_ok=True)
+            (legacy_journals / "2026-11-27.md").write_text(
+                "# 2026-11-27\n- 旧目录日记兼容兜底\n",
+                encoding="utf-8",
+            )
+
+            kernel = ShinobuKernel(home=home)
+            captured = {}
+            orig_heartbeat_cls = cli_mod.HeartbeatLoop
+
+            def _capture_heartbeat(*args, **kwargs):
+                captured["briefing_builder"] = kwargs.get("briefing_builder")
+                return orig_heartbeat_cls(*args, **kwargs)
+
+            with (
+                mock.patch.dict(
+                    os.environ,
+                    {"SHINOBU_ENGINE": "mock", "SHINOBU_DAILY_BRIEFING_HOUR": "8"},
+                    clear=False,
+                ),
+                mock.patch.object(cli_mod, "HeartbeatLoop", side_effect=_capture_heartbeat),
+            ):
+                daemon, store = build_daemon(kernel, engine_name="mock", port=0)
+            try:
+                builder = captured.get("briefing_builder")
+                self.assertTrue(callable(builder))
+                briefing_std = builder()
+                self.assertIn("标准日记内容进入早安简报", briefing_std)
+                self.assertNotIn("旧目录日记兼容兜底", briefing_std)
+
+                std_file.unlink()
+                briefing_legacy = builder()
+                self.assertIn("旧目录日记兼容兜底", briefing_legacy)
+            finally:
+                daemon.stop()
+                store.close()
+                kernel.close()
+
+    def test_chat_once_and_sleep_close_engine(self) -> None:
+        import contextlib
+        import io
+        from shinobu_core.server import cli as cli_mod
+        from shinobu_core.server.cli import main
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            kernel = ShinobuKernel(home=home)
+            close_mocks: list[mock.Mock] = []
+            orig_build_engine = cli_mod._build_engine
+
+            def _wrapped_build_engine(k, name):
+                eng = orig_build_engine(k, name)
+                cm = mock.Mock()
+                eng.close = cm  # type: ignore[attr-defined]
+                close_mocks.append(cm)
+                return eng
+
+            try:
+                with (
+                    mock.patch.object(cli_mod, "_build_engine", side_effect=_wrapped_build_engine),
+                    contextlib.redirect_stdout(io.StringIO()),
+                ):
+                    rc_chat = main(["chat", "--engine", "mock", "--once", "hi"], kernel=kernel)
+                    self.assertEqual(rc_chat, 0)
+                    self.assertEqual(len(close_mocks), 1)
+                    close_mocks[0].assert_called_once()
+
+                    rc_sleep = main(["sleep", "--engine", "mock"], kernel=kernel)
+                    self.assertEqual(rc_sleep, 0)
+                    self.assertEqual(len(close_mocks), 2)
+                    close_mocks[1].assert_called_once()
+            finally:
+                kernel.close()
+
+    def test_daemon_memory_and_timemap_hook_bus_events(self) -> None:
+        import types
+        from shinobu_core.server import daemon as daemon_mod
+
+        handler_cls = next(
+            obj
+            for obj in vars(daemon_mod).values()
+            if isinstance(obj, type) and hasattr(obj, "_handle_api_memory_search")
+        )
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "home"
+            kernel = ShinobuKernel(home=home)
+            try:
+                bus = kernel.hooks
+                seen_facts: list[dict] = []
+                seen_schedules: list[dict] = []
+
+                bus.on("fact_upserted", lambda payload: seen_facts.append(payload))
+                bus.on(
+                    "memory_search",
+                    lambda payload: [
+                        {"source": "hook_a", "query": payload["query"]},
+                        {"source": "hook_b", "query": payload["query"]},
+                    ],
+                )
+                bus.on(
+                    "schedule_created",
+                    lambda payload: seen_schedules.append(payload),
+                )
+
+                class _FakeStore:
+                    def upsert_fact(self, *, key, value, confidence, source_episode):
+                        return {
+                            "id": 1,
+                            "key": key,
+                            "value": value,
+                            "confidence": confidence,
+                            "source_episode": source_episode,
+                        }
+
+                    def search(self, q, limit=20):
+                        return [{"source": "sqlite", "query": q}]
+
+                    def add_schedule(self, trigger_at, label, payload):
+                        return 42
+
+                sent: list[tuple] = []
+                fake_ctx = types.SimpleNamespace(
+                    orchestrator=types.SimpleNamespace(
+                        store=_FakeStore(),
+                        active_episode_id="ep-test-1",
+                        _get_hook_bus=lambda: bus,
+                    )
+                )
+
+                class _TestHandler(handler_cls):  # type: ignore[valid-type,misc]
+                    _ctx = fake_ctx
+
+                handler = _TestHandler.__new__(_TestHandler)
+                handler._send_json = lambda status, payload: sent.append((status, payload))
+
+                # 1. fact_upserted
+                handler._read_json_body = lambda: {
+                    "key": "snack",
+                    "value": "donut",
+                    "confidence": 0.9,
+                }
+                handler._handle_api_memory_facts_upsert()
+                self.assertEqual(len(seen_facts), 1)
+                self.assertEqual(seen_facts[0]["fact"]["key"], "snack")
+                self.assertEqual(seen_facts[0]["episode_id"], "ep-test-1")
+
+                # 2. memory_search merges plugin batches and truncates to limit
+                sent.clear()
+                handler._handle_api_memory_search({"q": ["donut"], "limit": ["2"]})
+                self.assertEqual(len(sent), 1)
+                results = sent[0][1]["results"]
+                self.assertEqual(len(results), 2)
+                self.assertEqual([r["source"] for r in results], ["sqlite", "hook_a"])
+
+                # 3. schedule_created
+                handler._read_json_body = lambda: {
+                    "trigger_at": "2026-12-01T09:00:00+08:00",
+                    "label": "morning check",
+                    "payload": {"kind": "ping"},
+                }
+                handler._handle_api_timemap_create()
+                self.assertEqual(len(seen_schedules), 1)
+                self.assertEqual(seen_schedules[0]["id"], 42)
+                self.assertEqual(seen_schedules[0]["label"], "morning check")
+                self.assertEqual(seen_schedules[0]["payload"], {"kind": "ping"})
+            finally:
+                kernel.close()
+
     def test_doctor_json_text_and_secret_redaction(self) -> None:
         """shinobu doctor diagnoses drivers/isolation/plugins and never leaks raw secrets."""
         with tempfile.TemporaryDirectory() as tmp:
@@ -1199,7 +1458,7 @@ class TestCliAndDualGate(unittest.TestCase):
                     bearer_token="tok-secret-123",
                     dry_run=False,
                 )
-            expected_remote_auth_cmd = [
+            expected_remote_auth_exec_cmd = [
                 fake_agy,
                 "mcp",
                 "add",
@@ -1210,11 +1469,23 @@ class TestCliAndDualGate(unittest.TestCase):
                 "shinobu",
                 remote_url,
             ]
+            expected_remote_auth_display_cmd = [
+                fake_agy,
+                "mcp",
+                "add",
+                "--type",
+                "http",
+                "--header",
+                "Authorization: Bearer ***",
+                "shinobu",
+                remote_url,
+            ]
             self.assertTrue(res_remote_auth["ok"])
             self.assertTrue(res_remote_auth["executed"])
-            self.assertEqual(res_remote_auth["command"], expected_remote_auth_cmd)
+            self.assertEqual(res_remote_auth["command"], expected_remote_auth_display_cmd)
+            self.assertNotIn("tok-secret-123", " ".join(res_remote_auth["command"]))
             call_args, call_kwargs = mock_run.call_args
-            self.assertEqual(call_args[0], expected_remote_auth_cmd)
+            self.assertEqual(call_args[0], expected_remote_auth_exec_cmd)
             self.assertFalse(call_kwargs.get("shell", False))
 
             with (
@@ -1951,6 +2222,12 @@ class TestCliAndDualGate(unittest.TestCase):
                             "shinobu_core.mcp.community._resolve_agy_binary",
                             return_value="/usr/local/bin/agy",
                         ),
+                        _mock.patch(
+                            "shinobu_core.mcp.community.subprocess.run",
+                            return_value=subprocess.CompletedProcess(
+                                args=[], returncode=0, stdout="ok", stderr=""
+                            ),
+                        ) as mock_bridge_run,
                     ):
                         buf_env = _io.StringIO()
                         with _ctxlib.redirect_stdout(buf_env):
@@ -1960,7 +2237,6 @@ class TestCliAndDualGate(unittest.TestCase):
                                     "--bridge-agy",
                                     "--remote-url",
                                     "https://shinobu.ts.net/mcp",
-                                    "--dry-run",
                                     "--json",
                                 ]
                             )
@@ -1968,9 +2244,12 @@ class TestCliAndDualGate(unittest.TestCase):
                         res_env = json.loads(buf_env.getvalue())
                         self.assertTrue(res_env["ok"])
                         self.assertIn("https://shinobu.ts.net/mcp", res_env["command"])
+                        self.assertIn("Authorization: Bearer ***", res_env["command"])
+                        self.assertNotIn("env-remote-tok", " ".join(res_env["command"]))
+                        env_exec_cmd = mock_bridge_run.call_args[0][0]
                         self.assertTrue(
-                            any("env-remote-tok" in str(arg) for arg in res_env["command"]),
-                            f"expected env token in {res_env['command']!r}",
+                            any("env-remote-tok" in str(arg) for arg in env_exec_cmd),
+                            f"expected env token in exec_cmd={env_exec_cmd!r}",
                         )
 
                         buf_explicit = _io.StringIO()
@@ -1983,15 +2262,17 @@ class TestCliAndDualGate(unittest.TestCase):
                                     "https://shinobu.ts.net/mcp",
                                     "--bearer-token",
                                     "cli-override-tok",
-                                    "--dry-run",
                                     "--json",
                                 ]
                             )
                         self.assertEqual(rc_explicit, 0)
                         res_explicit = json.loads(buf_explicit.getvalue())
+                        self.assertIn("Authorization: Bearer ***", res_explicit["command"])
+                        self.assertNotIn("cli-override-tok", " ".join(res_explicit["command"]))
+                        explicit_exec_cmd = mock_bridge_run.call_args[0][0]
                         self.assertTrue(
-                            any("cli-override-tok" in str(arg) for arg in res_explicit["command"]),
-                            f"expected explicit token in {res_explicit['command']!r}",
+                            any("cli-override-tok" in str(arg) for arg in explicit_exec_cmd),
+                            f"expected explicit token in exec_cmd={explicit_exec_cmd!r}",
                         )
 
                     # Verify `build_daemon` wires `consolidator_engine=cloud_fallback` and `SHINOBU_AUTO_SLEEP_IDLE_SEC`

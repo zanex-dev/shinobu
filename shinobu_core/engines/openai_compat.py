@@ -413,20 +413,45 @@ class OpenAICompatEngine:
         last_error: RuntimeError | None = None
         last_exc: Exception | None = None
 
+        gcp_token_refreshed = False
+
         for model_idx, candidate in enumerate(candidates):
             attempt_payload = dict(payload)
             attempt_payload["model"] = candidate
             body = json.dumps(attempt_payload, ensure_ascii=False).encode("utf-8")
 
             for attempt in range(self.retry_max_attempts):
-                request = urllib.request.Request(
-                    self.endpoint_url,
-                    data=body,
-                    headers=self._build_headers(stream=stream),
-                    method="POST",
-                )
                 try:
-                    response = urllib.request.urlopen(request, timeout=self.timeout)
+                    while True:
+                        request = urllib.request.Request(
+                            self.endpoint_url,
+                            data=body,
+                            headers=self._build_headers(stream=stream),
+                            method="POST",
+                        )
+                        try:
+                            response = urllib.request.urlopen(request, timeout=self.timeout)
+                            break
+                        except urllib.error.HTTPError as exc:
+                            if (
+                                exc.code == 401
+                                and self._uses_gcp_metadata()
+                                and not gcp_token_refreshed
+                            ):
+                                gcp_token_refreshed = True
+                                with self._token_lock:
+                                    self._cached_gcp_token = ""
+                                    self._cached_gcp_token_expiry = 0.0
+                                try:
+                                    exc.close()
+                                except Exception:
+                                    pass
+                                logger.warning(
+                                    "OpenAICompatEngine HTTP 401 for model=%s; cleared cached GCP token and retrying once",
+                                    candidate,
+                                )
+                                continue
+                            raise
                 except urllib.error.HTTPError as exc:
                     if exc.code == 401 and self._uses_gcp_metadata():
                         with self._token_lock:

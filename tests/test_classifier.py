@@ -375,6 +375,7 @@ class TestBuildClassifierFromEnv(unittest.TestCase):
             )
             agy_main = AgySdkEngine(
                 mode="gemini",
+                api_key="main-agy-key",
                 save_dir=str(home / "sessions"),
                 session_map_path=str(home / "map.json"),
             )
@@ -396,6 +397,50 @@ class TestBuildClassifierFromEnv(unittest.TestCase):
             self.assertIsNone(clf._agy_engine.save_dir)
             self.assertIsNone(clf._agy_engine.session_map_path)
             self.assertTrue(clf._agy_engine.disable_builtin_tools)
+
+    def test_agy_backend_requires_credentials_or_ready_main_engine(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            env_empty = self._clean_classifier_env()
+
+            # SDK installed but no API key -> must NOT attach classifier_agy_sdk.
+            with (
+                mock.patch.dict(os.environ, env_empty, clear=True),
+                mock.patch(
+                    "shinobu_core.runtime.classifier._is_agy_sdk_available",
+                    return_value=True,
+                ),
+            ):
+                self.assertIsNone(build_classifier_from_env(home, None))
+
+            # Main engine is unconfigured gemini AgySdkEngine with no key -> skip AGY.
+            unready_main = AgySdkEngine(mode="gemini")
+            with mock.patch.dict(os.environ, env_empty, clear=True):
+                self.assertIsNone(build_classifier_from_env(home, unready_main))
+
+            # Non-gemini litert AgySdkEngine is ready even without API key.
+            local_main = AgySdkEngine(mode="litert", model_path=str(home / "m.task"))
+            with mock.patch.dict(os.environ, env_empty, clear=True):
+                clf_local = build_classifier_from_env(home, local_main)
+                self.assertIsNotNone(clf_local)
+                assert clf_local is not None
+                self.assertTrue(clf_local.has_agy_backend)
+
+            # SDK installed + GEMINI_API_KEY / SHINOBU_API_KEY -> AGY backend enabled.
+            for key_name in ("GEMINI_API_KEY", "SHINOBU_API_KEY"):
+                env_with_key = dict(env_empty)
+                env_with_key[key_name] = "test-api-key"
+                with (
+                    mock.patch.dict(os.environ, env_with_key, clear=True),
+                    mock.patch(
+                        "shinobu_core.runtime.classifier._is_agy_sdk_available",
+                        return_value=True,
+                    ),
+                ):
+                    clf = build_classifier_from_env(home, None)
+                    self.assertIsNotNone(clf)
+                    assert clf is not None
+                    self.assertTrue(clf.has_agy_backend)
 
 
 if __name__ == "__main__":

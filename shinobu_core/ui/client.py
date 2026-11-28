@@ -774,19 +774,39 @@ class DaemonClient:
                         elif line.startswith("data:"):
                             cur_data.append(line[len("data:") :].lstrip())
 
-                    if chunk_eof or stop_event.is_set():
+                    if stop_event.is_set():
                         break
 
-                    has_pending = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
-                    if not has_pending:
-                        readable, _, _ = select.select([sock], [], [], poll)
-                        if not readable:
-                            continue
-                    chunk = sock.recv(4096)
-                    if not chunk:
-                        # Server closed the stream; reconnect with backoff.
+                    stream_eof = chunk_eof
+                    if not stream_eof:
+                        has_pending = isinstance(sock, ssl.SSLSocket) and sock.pending() > 0
+                        if not has_pending:
+                            readable, _, _ = select.select([sock], [], [], poll)
+                            if not readable:
+                                continue
+                        chunk = sock.recv(4096)
+                        if not chunk:
+                            # Server closed the stream; flush any trailing frame before reconnecting.
+                            stream_eof = True
+                        else:
+                            raw_buf.extend(chunk)
+
+                    if stream_eof:
+                        if text_buf:
+                            tail_line = bytes(text_buf).decode("utf-8", errors="replace").rstrip("\r\n")
+                            text_buf.clear()
+                            if tail_line and not tail_line.startswith(":"):
+                                if tail_line.startswith("event:"):
+                                    cur_event = tail_line[len("event:") :].strip()
+                                elif tail_line.startswith("data:"):
+                                    cur_data.append(tail_line[len("data:") :].lstrip())
+                        if cur_event or cur_data:
+                            ev = _parse_sse_frame(cur_event, cur_data)
+                            cur_event = ""
+                            cur_data = []
+                            if ev is not None:
+                                yield ev
                         break
-                    raw_buf.extend(chunk)
             except DaemonAuthError:
                 raise
             except (DaemonClientError, ssl.SSLError, OSError) as exc:
