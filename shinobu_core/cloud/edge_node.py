@@ -447,42 +447,116 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
         except ValueError as exc:
             self._send_json(400, {"ok": False, "error": str(exc)})
             return
-        headers_sent = False
-        saw_done = False
+
+        import queue
+
+        started = time.monotonic()
+        keepalive_sec = float(getattr(self._node, "sse_keepalive_sec", 15.0))
         try:
-            for chunk in self._node.local_engine.stream_turn(req):
-                if not isinstance(chunk, TurnChunk):
-                    continue
-                if not headers_sent:
-                    self._send_sse_headers()
-                    headers_sent = True
-                event = self._node._serialize_turn_chunk(chunk)
-                if event["done"]:
-                    saw_done = True
-                self._write_sse_event(event)
+            self._send_sse_headers()
+            self._write_sse_event({"type": "ack", "keepalive": True, "stage": "accepted"})
         except (BrokenPipeError, ConnectionResetError):
             return
-        except Exception as exc:
-            if not headers_sent:
-                self._send_json(502, {"ok": False, "error": f"local_engine stream_turn failed: {exc}"})
-                return
-            try:
-                self._write_sse_event(
-                    {
-                        "delta": "",
-                        "tool_calls": [],
-                        "usage": None,
-                        "done": True,
-                        "ok": False,
-                        "error": f"local_engine stream_turn failed: {exc}",
-                    }
-                )
-            except (BrokenPipeError, ConnectionResetError):
-                pass
-            return
 
-        if not headers_sent:
-            self._send_sse_headers()
+        q: queue.Queue[tuple[str, Any]] = queue.Queue()
+        stop_flag = threading.Event()
+        last_progress_at = [0.0]
+
+        unsub: Callable[[], None] | None = None
+        add_listener = getattr(self._node.local_engine, "add_activity_listener", None)
+        if callable(add_listener):
+            def _on_activity(evt: dict[str, Any]) -> None:
+                if stop_flag.is_set():
+                    return
+                now = time.monotonic()
+                if now - last_progress_at[0] < min(keepalive_sec, 5.0):
+                    return
+                last_progress_at[0] = now
+                q.put(
+                    (
+                        "progress",
+                        {
+                            "type": "progress",
+                            "keepalive": True,
+                            "stage": str(evt.get("event") or "step_update"),
+                            "elapsed_ms": int((now - started) * 1000),
+                        },
+                    )
+                )
+
+            try:
+                unsub = add_listener(_on_activity)
+            except Exception:
+                unsub = None
+
+        def _worker() -> None:
+            try:
+                for chunk in self._node.local_engine.stream_turn(req):  # type: ignore[union-attr]
+                    if stop_flag.is_set():
+                        break
+                    if isinstance(chunk, TurnChunk):
+                        q.put(("chunk", chunk))
+                q.put(("end", None))
+            except Exception as exc:
+                q.put(("error", exc))
+            finally:
+                if callable(unsub):
+                    try:
+                        unsub()
+                    except Exception:
+                        pass
+
+        worker_thread = threading.Thread(target=_worker, daemon=True)
+        worker_thread.start()
+
+        saw_done = False
+        try:
+            while True:
+                try:
+                    kind, item = q.get(timeout=keepalive_sec)
+                except queue.Empty:
+                    self._write_sse_event(
+                        {
+                            "type": "keepalive",
+                            "keepalive": True,
+                            "elapsed_ms": int((time.monotonic() - started) * 1000),
+                        }
+                    )
+                    continue
+
+                if kind == "progress":
+                    self._write_sse_event(item)
+                elif kind == "chunk":
+                    event = self._node._serialize_turn_chunk(item)
+                    if event["done"]:
+                        saw_done = True
+                    self._write_sse_event(event)
+                elif kind == "error":
+                    self._write_sse_event(
+                        {
+                            "delta": "",
+                            "tool_calls": [],
+                            "usage": None,
+                            "done": True,
+                            "ok": False,
+                            "error": f"local_engine stream_turn failed: {item}",
+                        }
+                    )
+                    saw_done = True
+                    break
+                elif kind == "end":
+                    break
+        except (BrokenPipeError, ConnectionResetError):
+            stop_flag.set()
+            return
+        finally:
+            stop_flag.set()
+            if callable(unsub):
+                try:
+                    unsub()
+                except Exception:
+                    pass
+
         if not saw_done:
             try:
                 self._write_sse_event(
@@ -537,6 +611,7 @@ class EdgeNodeServer:
         max_output_bytes: int = 65536,
         max_body_bytes: int = 2 * 1024 * 1024,
         worker_id: str = "home_pc",
+        sse_keepalive_sec: float = 15.0,
     ) -> None:
         if not isinstance(node_token, str) or not node_token.strip():
             raise ValueError("node_token must be a non-empty string")
@@ -549,6 +624,10 @@ class EdgeNodeServer:
         timeout_val = float(exec_timeout_sec)
         if not math.isfinite(timeout_val) or timeout_val <= 0:
             raise ValueError("exec_timeout_sec must be a finite number greater than 0")
+
+        sse_keepalive_val = float(sse_keepalive_sec)
+        if not math.isfinite(sse_keepalive_val) or sse_keepalive_val <= 0:
+            raise ValueError("sse_keepalive_sec must be a finite number greater than 0")
 
         validated_bubble_url = ""
         if airi_bubble_url and str(airi_bubble_url).strip():
@@ -568,6 +647,7 @@ class EdgeNodeServer:
         self._airi_bubble_token: str = str(airi_bubble_token).strip()
         self._bubble_handler = bubble_handler
         self.exec_timeout_sec: float = timeout_val
+        self.sse_keepalive_sec: float = sse_keepalive_val
         self.max_output_bytes: int = max(256, int(max_output_bytes))
         self.max_body_bytes: int = max(1024, int(max_body_bytes))
         self.worker_id: str = str(worker_id).strip() or "home_pc"

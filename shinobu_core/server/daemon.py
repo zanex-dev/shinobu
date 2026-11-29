@@ -1018,29 +1018,57 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             )
             return
 
-        # Default: streaming SSE response
+        # Default: streaming SSE response with periodic keepalive comments
         self._start_sse_headers()
         try:
-            with self._ctx.chat_lock:
-                turn_iter = (
-                    self._ctx.orchestrator.send_message(text_str, attachments=attachments)
-                    if attachments
-                    else self._ctx.orchestrator.send_message(text_str)
-                )
-                for ev in turn_iter:
-                    self._ctx.publish_event(ev)
-                    self.wfile.write(_format_sse_event(ev))
-                    self.wfile.flush()
-        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.wfile.write(b": connected\n\n")
+            self.wfile.flush()
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
             return
-        except Exception as exc:
-            logging.getLogger(__name__).exception("Chat request failed: %s", exc)
-            err_ev = Event(kind="error", payload={"error": str(exc)})
+
+        ev_queue: queue.Queue[Event | None] = queue.Queue()
+        stop_event = threading.Event()
+
+        def _chat_worker() -> None:
             try:
-                self.wfile.write(_format_sse_event(err_ev))
+                with self._ctx.chat_lock:
+                    turn_iter = (
+                        self._ctx.orchestrator.send_message(text_str, attachments=attachments)
+                        if attachments
+                        else self._ctx.orchestrator.send_message(text_str)
+                    )
+                    for ev in turn_iter:
+                        if stop_event.is_set():
+                            break
+                        self._ctx.publish_event(ev)
+                        ev_queue.put(ev)
+            except Exception as exc:
+                logging.getLogger(__name__).exception("Chat request failed: %s", exc)
+                ev_queue.put(Event(kind="error", payload={"error": str(exc)}))
+            finally:
+                ev_queue.put(None)
+
+        worker = threading.Thread(target=_chat_worker, daemon=True)
+        worker.start()
+
+        keepalive_sec = float(getattr(self._ctx, "sse_keepalive_sec", 15.0))
+        try:
+            while True:
+                try:
+                    ev = ev_queue.get(timeout=keepalive_sec)
+                except queue.Empty:
+                    self.wfile.write(b": keepalive\n\n")
+                    self.wfile.flush()
+                    continue
+                if ev is None:
+                    break
+                self.wfile.write(_format_sse_event(ev))
                 self.wfile.flush()
-            except OSError:
-                pass
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError, OSError):
+            stop_event.set()
+            return
+        finally:
+            stop_event.set()
 
     def _handle_v1_models(self) -> None:
         self._send_json(

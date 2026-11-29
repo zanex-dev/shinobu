@@ -378,6 +378,23 @@ def _build_agy_cli_kwargs(
             out["settings"] = eff_settings
     elif eff_settings is not None:
         out["settings"] = eff_settings
+
+    raw_timeout = os.environ.get("SHINOBU_AGY_TIMEOUT", "").strip()
+    if raw_timeout:
+        try:
+            parsed_timeout = float(raw_timeout)
+            if parsed_timeout > 0.0:
+                out["timeout"] = parsed_timeout
+        except ValueError:
+            pass
+    raw_max_turn = os.environ.get("SHINOBU_AGY_MAX_TURN_TIMEOUT", "").strip()
+    if raw_max_turn:
+        try:
+            parsed_max_turn = float(raw_max_turn)
+            if parsed_max_turn > 0.0:
+                out["max_turn_timeout"] = parsed_max_turn
+        except ValueError:
+            pass
     return out
 
 
@@ -1011,7 +1028,7 @@ def build_telegram_bridge(
         text: str,
         attachments: list[dict[str, Any]] | None = None,
     ) -> str:
-        payload: dict[str, Any] = {"text": text, "stream": False}
+        payload: dict[str, Any] = {"text": text, "stream": True}
         if attachments:
             payload["attachments"] = attachments
         try:
@@ -1065,6 +1082,11 @@ def build_telegram_bridge(
                 if not isinstance(ev, dict):
                     continue
                 payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+                if ev.get("kind") == "error":
+                    err_detail = str(
+                        payload.get("error") or payload.get("detail") or "unknown daemon error"
+                    ).strip()
+                    raise RuntimeError(f"daemon HTTP 500: {err_detail}")
                 delta = payload.get("delta")
                 if isinstance(delta, str) and delta:
                     deltas.append(delta)
@@ -1428,11 +1450,24 @@ def build_telegram_bridge(
     else:
         effective_tz = float(tz_offset_hours)
 
+    raw_ack_delay = os.environ.get("SHINOBU_TELEGRAM_ACK_DELAY_SEC", "").strip()
+    try:
+        effective_ack_delay = float(raw_ack_delay) if raw_ack_delay else 15.0
+    except ValueError:
+        effective_ack_delay = 15.0
+    raw_progress_hb = os.environ.get("SHINOBU_TELEGRAM_PROGRESS_HEARTBEAT_SEC", "").strip()
+    try:
+        effective_progress_hb = float(raw_progress_hb) if raw_progress_hb else 45.0
+    except ValueError:
+        effective_progress_hb = 45.0
+
     return TelegramBotBridge(
         bot_token,
         allowed_chat_id,
         on_chat=_on_chat,
         on_approval_decision=_on_approval_decision,
+        ack_delay_sec=effective_ack_delay,
+        progress_heartbeat_sec=effective_progress_hb,
         on_status=_on_status,
         on_nodes=_on_nodes,
         on_tts=_on_tts,

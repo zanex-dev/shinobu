@@ -502,13 +502,17 @@ class TestNodeTurnAndHybridIntegration(unittest.TestCase):
                         if line.startswith("data:"):
                             events.append(_json.loads(line[5:].strip()))
 
-                self.assertEqual(len(events), 2)
-                self.assertEqual(events[0]["delta"], "hello ")
-                self.assertFalse(events[0]["done"])
-                self.assertEqual(events[1]["delta"], "sse!")
-                self.assertTrue(events[1]["done"])
-                self.assertEqual(events[1]["tool_calls"], [{"name": "demo_tool", "arguments": {"x": 1}}])
-                self.assertEqual(events[1]["usage"], {"prompt_tokens": 5, "completion_tokens": 3})
+                self.assertGreaterEqual(len(events), 3)
+                self.assertEqual(events[0].get("type"), "ack")
+                self.assertTrue(events[0].get("keepalive"))
+                chunk_events = [e for e in events if not e.get("keepalive")]
+                self.assertEqual(len(chunk_events), 2)
+                self.assertEqual(chunk_events[0]["delta"], "hello ")
+                self.assertFalse(chunk_events[0]["done"])
+                self.assertEqual(chunk_events[1]["delta"], "sse!")
+                self.assertTrue(chunk_events[1]["done"])
+                self.assertEqual(chunk_events[1]["tool_calls"], [{"name": "demo_tool", "arguments": {"x": 1}}])
+                self.assertEqual(chunk_events[1]["usage"], {"prompt_tokens": 5, "completion_tokens": 3})
 
                 # JSON fallback when Accept is application/json
                 code, jdata = _http_json(

@@ -1149,7 +1149,7 @@ class AgyCliEngine:
         agent_mode: str | None = None,
         persistent: bool = False,
         session_map_path: str | None = None,
-        timeout: float = 120.0,
+        timeout: float = 600.0,
         max_turn_timeout: float | None = None,
         on_activity: Callable[[dict[str, Any]], None] | None = None,
         extra_args: Sequence[str] = (),
@@ -1180,6 +1180,8 @@ class AgyCliEngine:
             else None
         )
         self._on_activity = on_activity
+        self._activity_lock = threading.Lock()
+        self._activity_listeners: list[Callable[[dict[str, Any]], None]] = []
         self.extra_args: tuple[str, ...] = tuple(extra_args)
         resolved_media_dir: Path | None = None
         if media_dir is not None and str(media_dir).strip():
@@ -1684,6 +1686,21 @@ class AgyCliEngine:
             self._persistent_stderr_thread = stderr_thread
         return new_proc, False, has_persisted, stderr_buf
 
+    def add_activity_listener(
+        self, listener: Callable[[dict[str, Any]], None]
+    ) -> Callable[[], None]:
+        with self._activity_lock:
+            self._activity_listeners.append(listener)
+
+        def _unsub() -> None:
+            with self._activity_lock:
+                try:
+                    self._activity_listeners.remove(listener)
+                except ValueError:
+                    pass
+
+        return _unsub
+
     def _notify_activity(
         self,
         *,
@@ -1693,21 +1710,28 @@ class AgyCliEngine:
         has_tool: bool = False,
         has_text: bool = False,
     ) -> None:
-        if self._on_activity is None:
+        with self._activity_lock:
+            listeners = list(self._activity_listeners)
+        if self._on_activity is None and not listeners:
             return
-        try:
-            self._on_activity(
-                {
-                    "episode_id": episode_id,
-                    "event": event,
-                    "status": status,
-                    "has_tool": has_tool,
-                    "has_text": has_text,
-                    "ts": round(time.time(), 3),
-                }
-            )
-        except Exception:
-            pass
+        payload = {
+            "episode_id": episode_id,
+            "event": event,
+            "status": status,
+            "has_tool": has_tool,
+            "has_text": has_text,
+            "ts": round(time.time(), 3),
+        }
+        if self._on_activity is not None:
+            try:
+                self._on_activity(payload)
+            except Exception:
+                pass
+        for listener in listeners:
+            try:
+                listener(payload)
+            except Exception:
+                pass
 
     def _format_timeout_error(self, reason: str = "idle") -> str:
         if reason == "max_turn" and self.max_turn_timeout is not None:
