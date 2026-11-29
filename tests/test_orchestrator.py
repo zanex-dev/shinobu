@@ -1460,6 +1460,136 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
             },
         )
 
+    def test_media_attachment_protocol_and_exports(self) -> None:
+        import shinobu_core
+        import shinobu_core.protocol as protocol_pkg
+        from shinobu_core.protocol.engine import MediaAttachment
+
+        self.assertIs(shinobu_core.MediaAttachment, MediaAttachment)
+        self.assertIs(protocol_pkg.MediaAttachment, MediaAttachment)
+
+        att = MediaAttachment.from_mapping(
+            {
+                "kind": "image",
+                "mime_type": "image/png",
+                "filename": "donut.png",
+                "data_b64": "AQIDBA==",
+                "size_bytes": 4,
+                "local_path": "",
+            }
+        )
+        self.assertEqual(
+            att.to_dict(),
+            {
+                "kind": "image",
+                "mime_type": "image/png",
+                "filename": "donut.png",
+                "data_b64": "AQIDBA==",
+                "size_bytes": 4,
+                "local_path": "",
+            },
+        )
+        req = TurnRequest(episode_id="ep_1", system_prefix="sys")
+        self.assertEqual(req.attachments, ())
+
+        with self.assertRaises(ValueError):
+            MediaAttachment.from_mapping({"kind": "", "mime_type": "image/png", "filename": "a.png"})
+        with self.assertRaises(ValueError):
+            MediaAttachment.from_mapping(
+                {"kind": "image", "mime_type": "image/png", "filename": "a.png", "size_bytes": -1}
+            )
+
+    def test_send_message_attachments_only_and_tool_round_isolation(self) -> None:
+        from shinobu_core.protocol.engine import MediaAttachment, TurnChunk
+
+        class _ToolRoundEngine:
+            name = "tool-round-media-stub"
+
+            def __init__(self) -> None:
+                self.requests: list[TurnRequest] = []
+
+            def stream_turn(self, req: TurnRequest):
+                self.requests.append(req)
+                if len(self.requests) == 1:
+                    yield TurnChunk(
+                        delta="先看看工具",
+                        tool_calls=[
+                            {"id": "call_1", "name": "recall_memory", "arguments": {"query": "screen"}}
+                        ],
+                        done=True,
+                    )
+                else:
+                    yield TurnChunk(delta="图片看完了！", done=True)
+
+            def complete_json(self, system: str, prompt: str) -> dict:
+                return {}
+
+        b64_payload = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk"
+        att = MediaAttachment(
+            kind="image",
+            mime_type="image/png",
+            filename="screen.png",
+            data_b64=b64_payload,
+            size_bytes=45,
+        )
+
+        # 1) Pure attachment turn (empty text) with tool call round
+        tool_engine = _ToolRoundEngine()
+        orch = Orchestrator(
+            home=self.home,
+            store=self.store,
+            engine=tool_engine,
+            kernel=self.kernel,
+        )
+
+        events1 = list(orch.send_message("", attachments=[att]))
+        ep1 = orch.active_prefix
+        assert ep1 is not None
+        self.assertTrue(verify_frozen(ep1))
+        self.assertEqual(len(tool_engine.requests), 2)
+
+        # Round 0 gets full attachments + default prompt; L0 system_prefix untouched.
+        req_r0, req_r1 = tool_engine.requests[0], tool_engine.requests[1]
+        self.assertIn("[User sent media attachment(s)]", req_r0.user_text)
+        self.assertEqual(req_r0.attachments, (att,))
+        self.assertNotIn(b64_payload, req_r0.system_prefix)
+        self.assertNotIn("screen.png", req_r0.system_prefix)
+
+        # Round 1 (after tool call) drops attachments and keeps only compact summary in history.
+        self.assertEqual(req_r1.attachments, ())
+        user_hist = [m for m in req_r1.history if m.get("role") == "user"]
+        self.assertEqual(len(user_hist), 1)
+        self.assertIn("[User sent media attachment(s)]", user_hist[0]["content"])
+        self.assertIn("[Attachment: screen.png (image/png, 45B)]", user_hist[0]["content"])
+        self.assertNotIn(b64_payload, user_hist[0]["content"])
+
+        # SQLite persisted turn stores only compact summary, zero base64 pollution.
+        stored_turns = self.store.get_turns(ep1.episode_id)
+        self.assertEqual(stored_turns[0]["role"], "user")
+        self.assertEqual(
+            stored_turns[0]["content"],
+            "[User sent media attachment(s)]\n[Attachment: screen.png (image/png, 45B)]",
+        )
+        self.assertNotIn(b64_payload, stored_turns[0]["content"])
+
+        done1 = [e for e in events1 if e.kind == "done"][-1]
+        self.assertEqual(done1.payload["prefix_sha256"], ep1.sha256)
+
+        # 2) Text + attachment turn keeps identical L0 prefix hash.
+        events2 = list(orch.send_message("帮我看看这个报错", attachments=[att]))
+        done2 = [e for e in events2 if e.kind == "done"][-1]
+        self.assertEqual(done2.payload["prefix_sha256"], ep1.sha256)
+        req_next = tool_engine.requests[2]
+        self.assertEqual(req_next.attachments, (att,))
+        self.assertIn("帮我看看这个报错", req_next.user_text)
+        self.assertEqual(req_next.system_prefix, req_r0.system_prefix)
+        # Prior history fed into turn 2 has no base64.
+        self.assertNotIn(b64_payload, json.dumps(req_next.history, ensure_ascii=False))
+
+        # 3) Empty text with no attachments still raises ValueError.
+        with self.assertRaises(ValueError):
+            list(orch.send_message("   "))
+
 
 if __name__ == "__main__":
     unittest.main()

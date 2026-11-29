@@ -5,6 +5,7 @@ from __future__ import annotations
 
 from shinobu_core.protocol.engine import (
     EngineAdapter,
+    MediaAttachment,
     ToolSpec,
     TurnChunk,
     TurnRequest,
@@ -21,6 +22,7 @@ __all__ = [
     "Event",
     "EventKind",
     "EventKindLiteral",
+    "MediaAttachment",
     "ToolSpec",
     "TurnChunk",
     "TurnRequest",

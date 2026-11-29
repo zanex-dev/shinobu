@@ -2690,5 +2690,181 @@ class TestDaemonEpisodesNewArchiveEvent(unittest.TestCase):
                 store.close()
 
 
+class TestDaemonChatAttachments(unittest.TestCase):
+    def test_chat_attachments_passthrough_and_validation(self) -> None:
+        import base64
+        from shinobu_core.server.daemon import MAX_ATTACHMENT_BYTES, _parse_chat_attachments
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "shinobu_home"
+            store = MemoryStore(home / "memory.db")
+            try:
+                engine = _StubEngine(chat_deltas=["收到", "附件！"])
+                orch = Orchestrator(home=home, store=store, engine=engine)
+                sm = PetStateMachine()
+                daemon = DaemonServer(
+                    orchestrator=orch,
+                    state_machine=sm,
+                    host="127.0.0.1",
+                    port=0,
+                    token="tok_media_test",
+                )
+                daemon.start()
+                try:
+                    raw_bytes = b"\x89PNG\r\n\x1a\nfake-image"
+                    b64_data = base64.b64encode(raw_bytes).decode("ascii")
+                    valid_att = {
+                        "kind": "image",
+                        "mime_type": "image/png",
+                        "filename": "clip.png",
+                        "data_b64": b64_data,
+                    }
+
+                    # 1) Attachment-only non-streaming /chat succeeds
+                    code, resp = _http_json(
+                        f"{daemon.url}/chat",
+                        method="POST",
+                        token=daemon.token,
+                        body={"attachments": [valid_att], "stream": False},
+                    )
+                    self.assertEqual(code, 200, f"attachment-only /chat failed: {resp}")
+                    self.assertEqual(resp["text"], "收到附件！")
+                    self.assertEqual(len(engine.requests), 1)
+                    req0 = engine.requests[0]
+                    self.assertEqual(len(req0.attachments), 1)
+                    self.assertEqual(req0.attachments[0].filename, "clip.png")
+                    self.assertEqual(req0.attachments[0].size_bytes, len(raw_bytes))
+                    self.assertEqual(req0.attachments[0].data_b64, b64_data)
+                    self.assertIn("[User sent media attachment(s)]", req0.user_text)
+
+                    # SQLite turn has compact summary and no base64
+                    turns = store.get_turns(resp["episode_id"])
+                    self.assertIn(
+                        f"[Attachment: clip.png (image/png, {len(raw_bytes)}B)]",
+                        turns[0]["content"],
+                    )
+                    self.assertNotIn(b64_data, turns[0]["content"])
+
+                    # 2) Text + attachment streaming SSE /chat succeeds
+                    req_obj = urllib_request.Request(
+                        f"{daemon.url}/chat",
+                        data=json.dumps(
+                            {
+                                "text": "看看这张图",
+                                "attachments": [valid_att],
+                                "stream": True,
+                            }
+                        ).encode("utf-8"),
+                        method="POST",
+                        headers={
+                            "Authorization": f"Bearer {daemon.token}",
+                            "Content-Type": "application/json",
+                        },
+                    )
+                    with urllib_request.urlopen(req_obj, timeout=5.0) as sse_resp:
+                        self.assertEqual(sse_resp.status, 200)
+                        frames = _parse_sse_stream(sse_resp, stop_after_event="done")
+                    self.assertTrue(any(ev == "done" for ev, _ in frames))
+                    self.assertEqual(len(engine.requests), 2)
+                    self.assertEqual(len(engine.requests[1].attachments), 1)
+                    self.assertIn("看看这张图", engine.requests[1].user_text)
+
+                    # 2b) >1 MiB valid attachment (up to 20 MiB) passes /chat body cap
+                    medium_bytes = b"M" * (1200 * 1024)
+                    medium_att = {
+                        "kind": "image",
+                        "mime_type": "image/jpeg",
+                        "filename": "photo_1_2m.jpg",
+                        "data_b64": base64.b64encode(medium_bytes).decode("ascii"),
+                    }
+                    c_med, r_med = _http_json(
+                        f"{daemon.url}/chat",
+                        method="POST",
+                        token=daemon.token,
+                        body={"attachments": [medium_att], "stream": False},
+                    )
+                    self.assertEqual(c_med, 200, f"1.2 MiB attachment /chat failed: {r_med}")
+                    self.assertEqual(engine.requests[2].attachments[0].size_bytes, len(medium_bytes))
+
+                    # 3) Invalid attachments -> HTTP 400 {"error": "invalid_attachments"}
+                    invalid_bodies: list[dict[str, Any]] = [
+                        {"text": "hi", "attachments": "not-a-list", "stream": False},
+                        {"text": "hi", "attachments": [valid_att] * 9, "stream": False},
+                        {
+                            "text": "hi",
+                            "attachments": [
+                                {
+                                    "kind": "image",
+                                    "mime_type": "image/png",
+                                    "filename": "bad.png",
+                                    "data_b64": "!!!not-valid-base64!!!",
+                                }
+                            ],
+                            "stream": False,
+                        },
+                        {
+                            "text": "hi",
+                            "attachments": [
+                                {
+                                    "kind": "image",
+                                    "mime_type": "image/png",
+                                    "filename": "empty.png",
+                                }
+                            ],
+                            "stream": False,
+                        },
+                        {
+                            "text": "hi",
+                            "attachments": [
+                                {
+                                    "kind": "image",
+                                    "mime_type": "image/png",
+                                    "filename": "huge.png",
+                                    "local_path": "/tmp/huge.png",
+                                    "size_bytes": MAX_ATTACHMENT_BYTES + 1,
+                                }
+                            ],
+                            "stream": False,
+                        },
+                    ]
+                    for bad_body in invalid_bodies:
+                        err_code, err_resp = _http_json(
+                            f"{daemon.url}/chat",
+                            method="POST",
+                            token=daemon.token,
+                            body=bad_body,
+                        )
+                        self.assertEqual(err_code, 400, f"expected 400 for {bad_body}, got {err_resp}")
+                        self.assertEqual(err_resp, {"error": "invalid_attachments"})
+
+                    # Direct guard check for decoded payload > 20 MiB
+                    oversized_b64 = base64.b64encode(b"a" * (MAX_ATTACHMENT_BYTES + 1)).decode("ascii")
+                    with self.assertRaises(ValueError):
+                        _parse_chat_attachments(
+                            [
+                                {
+                                    "kind": "document",
+                                    "mime_type": "application/octet-stream",
+                                    "filename": "oversized.bin",
+                                    "data_b64": oversized_b64,
+                                }
+                            ]
+                        )
+
+                    # 4) Empty text and no attachments still returns text_required
+                    c_empty, r_empty = _http_json(
+                        f"{daemon.url}/chat",
+                        method="POST",
+                        token=daemon.token,
+                        body={"text": "", "stream": False},
+                    )
+                    self.assertEqual(c_empty, 400)
+                    self.assertEqual(r_empty, {"error": "text_required"})
+                finally:
+                    daemon.stop()
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

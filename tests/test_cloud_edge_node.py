@@ -24,7 +24,7 @@ from shinobu_core.cloud.edge_node import (
 )
 from shinobu_core.cloud.hybrid_engine import HybridRouterEngine
 from shinobu_core.cloud.registry import WorkerRecord, WorkerRegistry
-from shinobu_core.protocol.engine import TurnChunk, TurnRequest
+from shinobu_core.protocol.engine import MediaAttachment, TurnChunk, TurnRequest
 
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
@@ -1776,6 +1776,141 @@ class TestEdgeNodeRound3SecurityHardening(unittest.TestCase):
                 self.assertTrue(header_text_413.startswith("HTTP/1.1 413 "), msg=header_text_413)
                 self.assertIn("connection: close", header_text_413.lower())
                 self.assertEqual(json.loads(body_bytes_413.decode("utf-8"))["ok"], False)
+
+
+class TestHybridEdgeMediaForwarding(unittest.TestCase):
+    def test_hybrid_router_to_edge_node_preserves_attachments(self) -> None:
+        import base64
+
+        local_engine = _FakeLocalEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            server = EdgeNodeServer(
+                local_engine,
+                node_token="edge-media-tok",
+                allowed_roots=[Path(tmp)],
+                port=0,
+            )
+            with server:
+                registry = WorkerRegistry()
+                registry.register(
+                    WorkerRecord(
+                        worker_id="home_pc",
+                        role="edge",
+                        base_url=f"http://127.0.0.1:{server.port}",
+                        token="edge-media-tok",
+                        capabilities=("brain", "terminal"),
+                    )
+                )
+                fallback = _FakeLocalEngine(name="cloud_fallback", model="cloud-model")
+                router = HybridRouterEngine(
+                    cloud_fallback=fallback,
+                    registry=registry,
+                )
+
+                att_img = MediaAttachment(
+                    kind="photo",
+                    mime_type="image/png",
+                    filename="screen.png",
+                    data_b64=base64.b64encode(b"\x89PNGtest").decode("ascii"),
+                    size_bytes=8,
+                )
+                att_voice = MediaAttachment(
+                    kind="voice",
+                    mime_type="audio/ogg",
+                    filename="memo.ogg",
+                    data_b64=base64.b64encode(b"OggStest").decode("ascii"),
+                    size_bytes=8,
+                )
+                req = TurnRequest(
+                    episode_id="ep-hybrid-mm",
+                    system_prefix="sys",
+                    history=[],
+                    user_text="帮我看看图和语音",
+                    attachments=(att_img, att_voice),
+                )
+
+                chunks = list(router.stream_turn(req))
+                self.assertTrue(any(c.delta for c in chunks))
+                self.assertEqual(len(local_engine.turn_requests), 1)
+                received = local_engine.turn_requests[0]
+                self.assertEqual(len(received.attachments), 2)
+                self.assertEqual(received.attachments[0].kind, "photo")
+                self.assertEqual(received.attachments[0].mime_type, "image/png")
+                self.assertEqual(received.attachments[0].filename, "screen.png")
+                self.assertEqual(received.attachments[0].data_b64, att_img.data_b64)
+                self.assertEqual(received.attachments[0].size_bytes, 8)
+                self.assertEqual(received.attachments[1].kind, "voice")
+                self.assertEqual(received.attachments[1].mime_type, "audio/ogg")
+                self.assertEqual(received.attachments[1].filename, "memo.ogg")
+                self.assertEqual(received.attachments[1].data_b64, att_voice.data_b64)
+
+                plain_payload = HybridRouterEngine._serialize_turn_request(
+                    TurnRequest(episode_id="ep-plain", system_prefix="", history=[], user_text="hi"),
+                    model="local-flagship",
+                )
+                self.assertNotIn("attachments", plain_payload)
+
+    def test_build_edge_node_wires_media_dir_and_preserves_agy_workspace_cwd(self) -> None:
+        import os
+        from unittest import mock
+
+        from shinobu_core.core.kernel import ShinobuKernel
+        from shinobu_core.engines.agy_engines import AgyCliEngine
+        from shinobu_core.server.cli import _build_agy_cli_kwargs, build_edge_node
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp) / "shinobu_home"
+            allowed_root = Path(tmp) / "sandbox_root"
+            allowed_root.mkdir(parents=True, exist_ok=True)
+            kernel = ShinobuKernel(home=home)
+
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("SHINOBU_MEDIA_STAGING_DIR", None)
+                os.environ.pop("SHINOBU_AGY_CWD", None)
+                server, _client = build_edge_node(
+                    kernel,
+                    cloud_url="http://127.0.0.1:8788",
+                    cloud_token="cloud-tok",
+                    node_token="node-tok",
+                    engine_name="agy_cli",
+                    allowed_roots=[allowed_root],
+                    port=0,
+                )
+                eng = server.local_engine
+                self.assertIsInstance(eng, AgyCliEngine)
+                assert isinstance(eng, AgyCliEngine)
+                expected_media_dir = (allowed_root / "shinobu-media-inbox").resolve()
+                expected_cwd = (home / "runtime" / "agy_workspace").resolve()
+                self.assertEqual(eng.media_dir, expected_media_dir)
+                self.assertTrue(expected_media_dir.is_dir())
+                self.assertIn(str(expected_media_dir), eng._cli_add_dirs())
+                persist_cmd = eng._build_persistent_command("agy")
+                self.assertIn("--add-dir", persist_cmd)
+                self.assertIn(str(expected_media_dir), persist_cmd)
+                self.assertEqual(Path(eng.cwd or "").resolve(), expected_cwd)
+
+            custom_media = Path(tmp) / "custom_staging"
+            with mock.patch.dict(
+                os.environ,
+                {"SHINOBU_MEDIA_STAGING_DIR": str(custom_media)},
+                clear=False,
+            ):
+                kwargs = _build_agy_cli_kwargs(kernel)
+                self.assertEqual(kwargs["media_dir"], custom_media.resolve())
+                self.assertTrue(custom_media.is_dir())
+                server2, _client2 = build_edge_node(
+                    kernel,
+                    cloud_url="http://127.0.0.1:8788",
+                    cloud_token="cloud-tok",
+                    node_token="node-tok",
+                    engine_name="agy_cli",
+                    allowed_roots=[allowed_root],
+                    port=0,
+                )
+                eng2 = server2.local_engine
+                assert isinstance(eng2, AgyCliEngine)
+                self.assertEqual(eng2.media_dir, custom_media.resolve())
+                self.assertIn(str(custom_media.resolve()), eng2._cli_add_dirs())
 
 
 if __name__ == "__main__":

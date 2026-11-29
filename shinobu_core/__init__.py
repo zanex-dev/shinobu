@@ -16,6 +16,7 @@ from shinobu_core.core.kernel import (
 )
 from shinobu_core.protocol.engine import (
     EngineAdapter,
+    MediaAttachment,
     ToolSpec,
     TurnChunk,
     TurnRequest,
@@ -26,7 +27,7 @@ from shinobu_core.protocol.events import (
     EventKind,
 )
 
-__version__ = "1.3.0"
+__version__ = "1.4.0"
 
 __all__ = [
     "__version__",
@@ -37,6 +38,7 @@ __all__ = [
     "EventKind",
     "HOME_ENV",
     "HookBus",
+    "MediaAttachment",
     "PLUGIN_GROUP",
     "PluginLoadRecord",
     "ShinobuKernel",

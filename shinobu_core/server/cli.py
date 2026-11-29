@@ -275,6 +275,7 @@ def _build_agy_cli_kwargs(
     agent_mode: str | None = None,
     persistent: bool | None = None,
     add_dirs: Sequence[str | Path] | None = None,
+    media_dir: str | Path | None = None,
     skip_permissions: bool | None = None,
     settings: str | dict[str, Any] | None = None,
     default_effort: str = "",
@@ -331,6 +332,15 @@ def _build_agy_cli_kwargs(
             seen_add_dirs.add(norm_key)
             merged_add_dirs.append(resolved_dir)
 
+    env_media_dir = os.environ.get("SHINOBU_MEDIA_STAGING_DIR", "").strip()
+    resolved_media_dir: Path | None = None
+    if media_dir is not None and str(media_dir).strip():
+        resolved_media_dir = Path(media_dir).expanduser().resolve()
+    elif env_media_dir:
+        resolved_media_dir = Path(env_media_dir).expanduser().resolve()
+    if resolved_media_dir is not None:
+        resolved_media_dir.mkdir(parents=True, exist_ok=True)
+
     env_skip_permissions = _parse_optional_bool(
         os.environ.get("SHINOBU_AGY_SKIP_PERMISSIONS", "")
     )
@@ -359,6 +369,8 @@ def _build_agy_cli_kwargs(
         out["persistent"] = eff_persistent
     if merged_add_dirs:
         out["add_dirs"] = tuple(merged_add_dirs)
+    if resolved_media_dir is not None:
+        out["media_dir"] = resolved_media_dir
     if eff_skip_permissions:
         out["skip_permissions"] = True
     if isinstance(eff_settings, str):
@@ -990,18 +1002,25 @@ def build_telegram_bridge(
     timeout_sec: float = 600.0,
     quiet_hours: str | None = None,
     tz_offset_hours: float | None = None,
+    allow_media: bool | None = None,
 ) -> TelegramBotBridge:
     """Wire `TelegramBotBridge` (T04 four-lock isolation) to a running Shinobu daemon."""
     base = daemon_url.rstrip("/")
 
-    def _on_chat(text: str) -> str:
+    def _on_chat(
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> str:
+        payload: dict[str, Any] = {"text": text, "stream": False}
+        if attachments:
+            payload["attachments"] = attachments
         try:
             raw_bytes = _daemon_http_call(
                 base,
                 daemon_token,
                 "POST",
                 "/chat",
-                {"text": text, "stream": False},
+                payload,
                 timeout=timeout_sec,
                 expect_bytes=True,
             )
@@ -1388,6 +1407,12 @@ def build_telegram_bridge(
     menu_env = os.environ.get("SHINOBU_TELEGRAM_MENU", "").strip().lower()
     register_commands = menu_env not in ("0", "false", "no", "off")
 
+    if allow_media is None:
+        media_env = os.environ.get("SHINOBU_TELEGRAM_ALLOW_MEDIA", "").strip().lower()
+        media_enabled_default = media_env not in ("0", "false", "no", "off")
+    else:
+        media_enabled_default = bool(allow_media)
+
     if quiet_hours is None:
         env_quiet = os.environ.get("SHINOBU_QUIET_HOURS")
         effective_quiet = "01:00-08:00" if env_quiet is None else env_quiet.strip()
@@ -1419,6 +1444,7 @@ def build_telegram_bridge(
         on_remind=_on_remind,
         register_commands=register_commands,
         api_base=api_base,
+        media_enabled_default=media_enabled_default,
         typing_indicator=typing_enabled,
         quiet_hours=effective_quiet,
         tz_offset_hours=effective_tz,
@@ -1467,6 +1493,8 @@ def _cmd_telegram(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
     except ValueError:
         tz_offset_hours = 8.0
 
+    allow_media = getattr(args, "allow_media", None)
+
     bridge = build_telegram_bridge(
         bot_token=bot_token,
         allowed_chat_id=chat_id,
@@ -1476,6 +1504,7 @@ def _cmd_telegram(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         timeout_sec=chat_timeout_sec,
         quiet_hours=quiet_hours,
         tz_offset_hours=tz_offset_hours,
+        allow_media=allow_media,
     )
 
     def _on_proactive_event(ev: Any) -> None:
@@ -1605,6 +1634,21 @@ def build_edge_node(
     if not effective_node_token:
         effective_node_token = secrets.token_urlsafe(24)
 
+    roots: list[Path] = []
+    if allowed_roots:
+        for r in allowed_roots:
+            if str(r).strip():
+                roots.append(Path(r).expanduser().resolve())
+    if not roots:
+        roots = [Path.cwd().resolve()]
+
+    env_media_dir = os.environ.get("SHINOBU_MEDIA_STAGING_DIR", "").strip()
+    node_media_dir = (
+        Path(env_media_dir).expanduser().resolve()
+        if env_media_dir
+        else (roots[0] / "shinobu-media-inbox")
+    )
+
     resolved_engine_name = (
         (engine_name or "").strip()
         or os.environ.get("SHINOBU_NODE_ENGINE", "").strip()
@@ -1620,6 +1664,7 @@ def build_edge_node(
             agent_mode=agy_mode,
             persistent=persistent,
             add_dirs=agy_add_dirs,
+            media_dir=node_media_dir,
             skip_permissions=agy_skip_permissions,
             default_effort="low",
             default_persistent=True,
@@ -1627,14 +1672,6 @@ def build_edge_node(
         local_engine = create_engine(resolved_engine_name, **agy_kwargs)
     else:
         local_engine = _build_engine(kernel, resolved_engine_name)
-
-    roots: list[Path] = []
-    if allowed_roots:
-        for r in allowed_roots:
-            if str(r).strip():
-                roots.append(Path(r).expanduser().resolve())
-    if not roots:
-        roots = [Path.cwd().resolve()]
 
     server = EdgeNodeServer(
         local_engine,
@@ -3035,6 +3072,20 @@ def build_parser(kernel: ShinobuKernel | None = None) -> argparse.ArgumentParser
         type=float,
         default=None,
         help="Timeout in seconds for /chat calls from Telegram bridge to daemon (env: SHINOBU_TELEGRAM_CHAT_TIMEOUT, default: 600.0).",
+    )
+    media_group = p_telegram.add_mutually_exclusive_group()
+    media_group.add_argument(
+        "--allow-media",
+        dest="allow_media",
+        action="store_true",
+        default=None,
+        help="Allow direct private media/file attachments from the whitelisted owner (env: SHINOBU_TELEGRAM_ALLOW_MEDIA, default: on).",
+    )
+    media_group.add_argument(
+        "--no-media",
+        dest="allow_media",
+        action="store_false",
+        help="Re-enable strict zero-media shield (block media attachments and disable getFile).",
     )
     p_telegram.set_defaults(func=_cmd_telegram)
 

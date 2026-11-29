@@ -12,25 +12,28 @@ Four-layer physical isolation lock (`filter_update`):
 3. No forwarded messages: messages carrying `forward_origin`, `forward_date`,
    `forward_from`, `forward_from_chat` (or other forward markers) are blocked
    with a plain-text notice and never forwarded to the model.
-4. Zero-media blindfold shield: messages carrying `photo`, `video`,
-   `animation`, `sticker`, `document`, or `video_note` are blocked with a
-   plain-text notice, never download files via `getFile`, and never enter model
-   context (including captions).
+4. Configurable media shield: direct private media (`photo`, `video`,
+   `animation`, `sticker`, `document`, `video_note`, `voice`, `audio`) from
+   the whitelisted owner is allowed by default via controlled `getFile`
+   downloads and can be toggled via `/media on|off` to restore strict blocking.
 """
 
 from __future__ import annotations
 
+import base64
 from collections.abc import Mapping
 from datetime import datetime, timedelta, timezone
 import inspect
 import json
 import logging
+import mimetypes
 import queue
 import re
 import threading
 import time
 from typing import Any, Callable
 import urllib.error
+import urllib.parse
 import urllib.request
 import uuid
 
@@ -107,7 +110,7 @@ FORWARD_BLOCKED_FIELDS: tuple[str, ...] = (
     "is_automatic_forward",
 )
 
-# Layer 4: zero-media blindfold fields (never download via getFile, never feed LLM)
+# Layer 4: media shield fields (enforced when media_enabled is False)
 MEDIA_BLOCKED_FIELDS: tuple[str, ...] = (
     "photo",
     "video",
@@ -115,6 +118,8 @@ MEDIA_BLOCKED_FIELDS: tuple[str, ...] = (
     "sticker",
     "document",
     "video_note",
+    "voice",
+    "audio",
 )
 
 # Message container keys checked by the isolation filter
@@ -155,7 +160,12 @@ def _extract_update_message(update: dict[str, Any]) -> tuple[str, dict[str, Any]
     return "", None
 
 
-def filter_update(update: dict[str, Any], allowed_chat_id: int | str) -> tuple[bool, str]:
+def filter_update(
+    update: dict[str, Any],
+    allowed_chat_id: int | str,
+    *,
+    media_enabled: bool = True,
+) -> tuple[bool, str]:
     """Apply the 4-layer physical isolation lock to a Telegram Update dict.
 
     Returns ``(allowed, reason)``:
@@ -163,7 +173,8 @@ def filter_update(update: dict[str, Any], allowed_chat_id: int | str) -> tuple[b
     - ``(False, "non_private_chat")`` or ``(False, "unauthorized_chat")`` when
       the update must be silently dropped.
     - ``(False, "blocked_forward:<field>")`` when blocked by Layer 3.
-    - ``(False, "blocked_media:<field>")`` when blocked by Layer 4.
+    - ``(False, "blocked_media:<field>")`` when blocked by Layer 4 (only when
+      ``media_enabled`` is ``False``).
     """
     if not isinstance(update, dict):
         return False, "invalid_update"
@@ -220,12 +231,266 @@ def filter_update(update: dict[str, Any], allowed_chat_id: int | str) -> tuple[b
         elif val is not None:
             return False, f"blocked_forward:{field_name}"
 
-    # Layer 4: zero-media blindfold shield
-    for field_name in MEDIA_BLOCKED_FIELDS:
-        if field_name in msg and msg[field_name]:
-            return False, f"blocked_media:{field_name}"
+    # Layer 4: media shield (enforced when media_enabled is False)
+    if not media_enabled:
+        for field_name in MEDIA_BLOCKED_FIELDS:
+            if field_name in msg and msg[field_name]:
+                return False, f"blocked_media:{field_name}"
 
     return True, "ok_message"
+
+
+class _MediaTooLargeError(Exception):
+    """Raised when a Telegram media attachment exceeds max_media_bytes."""
+
+    def __init__(self, size_bytes: int, limit_bytes: int) -> None:
+        self.size_bytes = int(size_bytes)
+        self.limit_bytes = int(limit_bytes)
+        super().__init__(
+            f"Media attachment size ({self.size_bytes} bytes) exceeds limit ({self.limit_bytes} bytes)"
+        )
+
+
+def _guess_mime_from_name(name: str, fallback: str) -> str:
+    if name:
+        guessed, _ = mimetypes.guess_type(name)
+        if guessed:
+            return guessed
+    return fallback
+
+
+def _classify_document_kind(mime_type: str) -> str:
+    lower = (mime_type or "").strip().lower()
+    if lower.startswith("image/"):
+        return "image"
+    if lower.startswith("audio/"):
+        return "audio"
+    if lower.startswith("video/"):
+        return "video"
+    return "document"
+
+
+def _extract_media_specs(msg: dict[str, Any]) -> list[dict[str, Any]]:
+    """Extract normalized downloadable media descriptors from a Telegram message."""
+    specs: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+
+    def _register(spec: dict[str, Any], unique_id: str | None = None) -> None:
+        fid = str(spec.get("file_id") or "").strip()
+        if not fid:
+            return
+        dedup_key = str(unique_id or "").strip() or fid
+        if dedup_key in seen_ids or fid in seen_ids:
+            return
+        seen_ids.add(fid)
+        seen_ids.add(dedup_key)
+        specs.append(spec)
+
+    # 1. photo: pick highest resolution ([-1])
+    photo = msg.get("photo")
+    if isinstance(photo, list) and photo:
+        valid_photos = [p for p in photo if isinstance(p, dict) and p.get("file_id")]
+        if valid_photos:
+            best = valid_photos[-1]
+            _register(
+                {
+                    "field": "photo",
+                    "file_id": str(best["file_id"]),
+                    "file_size": best.get("file_size"),
+                    "kind": "image",
+                    "mime_type": "image/jpeg",
+                    "mime_explicit": False,
+                    "filename": "photo.jpg",
+                    "filename_explicit": False,
+                },
+                unique_id=best.get("file_unique_id"),
+            )
+
+    # 2. sticker: for .tgs / animated stickers, prefer static thumbnail/thumb
+    sticker = msg.get("sticker")
+    if isinstance(sticker, dict) and sticker.get("file_id"):
+        is_animated = bool(sticker.get("is_animated"))
+        is_video = bool(sticker.get("is_video"))
+        raw_name = str(sticker.get("file_name") or "").strip()
+        raw_mime = str(sticker.get("mime_type") or "").strip()
+        is_tgs = (
+            is_animated
+            or raw_name.lower().endswith(".tgs")
+            or raw_mime.lower() == "application/x-tgsticker"
+        )
+        thumb = sticker.get("thumbnail") or sticker.get("thumb")
+        if is_tgs and isinstance(thumb, dict) and thumb.get("file_id"):
+            _register(
+                {
+                    "field": "sticker",
+                    "file_id": str(thumb["file_id"]),
+                    "file_size": thumb.get("file_size"),
+                    "kind": "image",
+                    "mime_type": "image/webp",
+                    "mime_explicit": False,
+                    "filename": "sticker_thumb.webp",
+                    "filename_explicit": False,
+                },
+                unique_id=thumb.get("file_unique_id"),
+            )
+        elif is_video:
+            _register(
+                {
+                    "field": "sticker",
+                    "file_id": str(sticker["file_id"]),
+                    "file_size": sticker.get("file_size"),
+                    "kind": "video",
+                    "mime_type": raw_mime or "video/webm",
+                    "mime_explicit": bool(raw_mime),
+                    "filename": raw_name or "sticker.webm",
+                    "filename_explicit": bool(raw_name),
+                },
+                unique_id=sticker.get("file_unique_id"),
+            )
+        elif is_tgs:
+            _register(
+                {
+                    "field": "sticker",
+                    "file_id": str(sticker["file_id"]),
+                    "file_size": sticker.get("file_size"),
+                    "kind": "sticker",
+                    "mime_type": raw_mime or "application/x-tgsticker",
+                    "mime_explicit": bool(raw_mime),
+                    "filename": raw_name or "sticker.tgs",
+                    "filename_explicit": bool(raw_name),
+                },
+                unique_id=sticker.get("file_unique_id"),
+            )
+        else:
+            _register(
+                {
+                    "field": "sticker",
+                    "file_id": str(sticker["file_id"]),
+                    "file_size": sticker.get("file_size"),
+                    "kind": "image",
+                    "mime_type": raw_mime or "image/webp",
+                    "mime_explicit": bool(raw_mime),
+                    "filename": raw_name or "sticker.webp",
+                    "filename_explicit": bool(raw_name),
+                },
+                unique_id=sticker.get("file_unique_id"),
+            )
+
+    # 3. video
+    video = msg.get("video")
+    if isinstance(video, dict) and video.get("file_id"):
+        raw_mime = str(video.get("mime_type") or "").strip()
+        raw_name = str(video.get("file_name") or "").strip()
+        _register(
+            {
+                "field": "video",
+                "file_id": str(video["file_id"]),
+                "file_size": video.get("file_size"),
+                "kind": "video",
+                "mime_type": raw_mime or _guess_mime_from_name(raw_name, "video/mp4"),
+                "mime_explicit": bool(raw_mime),
+                "filename": raw_name or "video.mp4",
+                "filename_explicit": bool(raw_name),
+            },
+            unique_id=video.get("file_unique_id"),
+        )
+
+    # 4. animation (GIF/MP4)
+    animation = msg.get("animation")
+    if isinstance(animation, dict) and animation.get("file_id"):
+        raw_mime = str(animation.get("mime_type") or "").strip()
+        raw_name = str(animation.get("file_name") or "").strip()
+        mime = raw_mime or _guess_mime_from_name(raw_name, "video/mp4")
+        kind = "image" if mime.lower().startswith("image/") else "video"
+        _register(
+            {
+                "field": "animation",
+                "file_id": str(animation["file_id"]),
+                "file_size": animation.get("file_size"),
+                "kind": kind,
+                "mime_type": mime,
+                "mime_explicit": bool(raw_mime),
+                "filename": raw_name or "animation.mp4",
+                "filename_explicit": bool(raw_name),
+            },
+            unique_id=animation.get("file_unique_id"),
+        )
+
+    # 5. video_note
+    video_note = msg.get("video_note")
+    if isinstance(video_note, dict) and video_note.get("file_id"):
+        _register(
+            {
+                "field": "video_note",
+                "file_id": str(video_note["file_id"]),
+                "file_size": video_note.get("file_size"),
+                "kind": "video",
+                "mime_type": "video/mp4",
+                "mime_explicit": False,
+                "filename": "video_note.mp4",
+                "filename_explicit": False,
+            },
+            unique_id=video_note.get("file_unique_id"),
+        )
+
+    # 6. voice
+    voice = msg.get("voice")
+    if isinstance(voice, dict) and voice.get("file_id"):
+        raw_mime = str(voice.get("mime_type") or "").strip()
+        _register(
+            {
+                "field": "voice",
+                "file_id": str(voice["file_id"]),
+                "file_size": voice.get("file_size"),
+                "kind": "audio",
+                "mime_type": raw_mime or "audio/ogg",
+                "mime_explicit": bool(raw_mime),
+                "filename": "voice.ogg",
+                "filename_explicit": False,
+            },
+            unique_id=voice.get("file_unique_id"),
+        )
+
+    # 7. audio
+    audio = msg.get("audio")
+    if isinstance(audio, dict) and audio.get("file_id"):
+        raw_mime = str(audio.get("mime_type") or "").strip()
+        raw_name = str(audio.get("file_name") or "").strip()
+        _register(
+            {
+                "field": "audio",
+                "file_id": str(audio["file_id"]),
+                "file_size": audio.get("file_size"),
+                "kind": "audio",
+                "mime_type": raw_mime or _guess_mime_from_name(raw_name, "audio/mpeg"),
+                "mime_explicit": bool(raw_mime),
+                "filename": raw_name or "audio.mp3",
+                "filename_explicit": bool(raw_name),
+            },
+            unique_id=audio.get("file_unique_id"),
+        )
+
+    # 8. document (PDF, files, uncompressed images, etc.)
+    document = msg.get("document")
+    if isinstance(document, dict) and document.get("file_id"):
+        raw_mime = str(document.get("mime_type") or "").strip()
+        raw_name = str(document.get("file_name") or "").strip()
+        mime = raw_mime or _guess_mime_from_name(raw_name, "application/octet-stream")
+        _register(
+            {
+                "field": "document",
+                "file_id": str(document["file_id"]),
+                "file_size": document.get("file_size"),
+                "kind": _classify_document_kind(mime),
+                "mime_type": mime,
+                "mime_explicit": bool(raw_mime),
+                "filename": raw_name or "document.bin",
+                "filename_explicit": bool(raw_name),
+            },
+            unique_id=document.get("file_unique_id"),
+        )
+
+    return specs
 
 
 def _encode_multipart_form_data(
@@ -441,6 +706,7 @@ class TelegramBotBridge:
         {"command": "think", "description": "调整思考深度（关闭/低/中/高）"},
         {"command": "status", "description": "查看系统与引擎运行状态"},
         {"command": "voice", "description": "开关语音回复"},
+        {"command": "media", "description": "开关图片/音视频/文档接收"},
         {"command": "nodes", "description": "查看在线边缘/算力节点"},
         {"command": "remind", "description": "查看或新建定时提醒"},
         {"command": "help", "description": "查看所有可用指令与用法"},
@@ -451,7 +717,7 @@ class TelegramBotBridge:
         bot_token: str,
         allowed_chat_id: int | str,
         *,
-        on_chat: Callable[[str], Any],
+        on_chat: Callable[..., Any],
         on_approval_decision: Callable[..., Any],
         on_status: Callable[[], Any],
         on_nodes: Callable[[], Any],
@@ -469,6 +735,8 @@ class TelegramBotBridge:
         backoff_initial_sec: float = 1.0,
         backoff_max_sec: float = 30.0,
         voice_enabled_default: bool = False,
+        media_enabled_default: bool = True,
+        max_media_bytes: int = 15 * 1024 * 1024,
         typing_indicator: bool = False,
         typing_refresh_sec: float = 4.0,
         quiet_hours: str = "01:00-08:00",
@@ -511,12 +779,16 @@ class TelegramBotBridge:
 
         self._state_lock = threading.RLock()
         self._voice_enabled = bool(voice_enabled_default)
+        self._media_enabled = bool(media_enabled_default)
+        self._max_media_bytes = max(1, int(max_media_bytes))
         self._typing_indicator = bool(typing_indicator)
         self._typing_refresh_sec = max(0.05, float(typing_refresh_sec))
         self._offset: int = 0
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
-        self._chat_queue: queue.Queue[str | None] = queue.Queue()
+        self._chat_queue: queue.Queue[tuple[str, list[dict[str, Any]]] | str | None] = (
+            queue.Queue()
+        )
         self._chat_worker_thread: threading.Thread | None = None
         self._approval_messages: dict[str, tuple[int, str]] = {}
 
@@ -737,6 +1009,11 @@ class TelegramBotBridge:
             return self._voice_enabled
 
     @property
+    def media_enabled(self) -> bool:
+        with self._state_lock:
+            return self._media_enabled
+
+    @property
     def is_running(self) -> bool:
         with self._state_lock:
             return self._poll_thread is not None and self._poll_thread.is_alive()
@@ -750,12 +1027,122 @@ class TelegramBotBridge:
         clean_method = str(method or "").strip().lstrip("/")
         if not clean_method:
             raise ValueError("Telegram API method must not be empty")
-        # Physical guard: getFile is permanently forbidden by Layer 4 isolation.
-        if "getfile" in clean_method.lower():
+        # Physical guard: getFile is only allowed when media_enabled is True.
+        if "getfile" in clean_method.lower() and not self.media_enabled:
             raise PermissionError(
-                "Telegram API 'getFile' is permanently disabled by zero-media isolation"
+                "Telegram API 'getFile' is disabled while media shield is active"
             )
         return f"{self._api_base}/bot{self._bot_token}/{clean_method}"
+
+    def _download_telegram_file_bytes(
+        self,
+        file_id: str,
+        *,
+        expected_size: int | None = None,
+    ) -> tuple[bytes, str]:
+        """Download a Telegram file via getFile + /file/bot<token>/<file_path>."""
+        if not self.media_enabled:
+            raise PermissionError(
+                "Telegram media download is disabled while media shield is active"
+            )
+
+        limit = self._max_media_bytes
+        if isinstance(expected_size, int) and not isinstance(expected_size, bool):
+            if expected_size > limit:
+                raise _MediaTooLargeError(expected_size, limit)
+
+        meta = self._call_json_api("getFile", {"file_id": file_id})
+        result = meta.get("result")
+        if not isinstance(result, dict):
+            raise TelegramApiError("Telegram API getFile returned invalid result object")
+
+        reported_size = result.get("file_size")
+        if isinstance(reported_size, int) and not isinstance(reported_size, bool):
+            if reported_size > limit:
+                raise _MediaTooLargeError(reported_size, limit)
+
+        file_path = str(result.get("file_path") or "").strip()
+        if (
+            not file_path
+            or file_path.startswith("/")
+            or file_path.startswith("\\")
+            or "\\" in file_path
+            or ".." in file_path
+            or "\x00" in file_path
+        ):
+            raise TelegramApiError(
+                self._redact_text(f"Telegram API getFile returned unsafe file_path: {file_path}")
+            )
+
+        encoded_path = urllib.parse.quote(file_path, safe="/")
+        download_url = f"{self._api_base}/file/bot{self._bot_token}/{encoded_path}"
+        req = urllib.request.Request(url=download_url, method="GET")
+        try:
+            with urllib.request.urlopen(req, timeout=self._http_timeout_sec) as resp:
+                try:
+                    raw_bytes = resp.read(limit + 1)
+                except TypeError:
+                    raw_bytes = resp.read()
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                err_body = str(exc)
+            raise TelegramApiError(
+                self._redact_text(
+                    f"Telegram file download failed with HTTP {exc.code}: {err_body}"
+                )
+            ) from None
+        except urllib.error.URLError as exc:
+            raise TelegramApiError(
+                self._redact_text(f"Telegram file download network error: {exc.reason}")
+            ) from None
+        except OSError as exc:
+            raise TelegramApiError(
+                self._redact_text(f"Telegram file download transport error: {exc}")
+            ) from None
+
+        if len(raw_bytes) > limit:
+            raise _MediaTooLargeError(len(raw_bytes), limit)
+
+        return raw_bytes, file_path
+
+    def _download_media_attachments(
+        self,
+        specs: list[dict[str, Any]],
+    ) -> list[dict[str, Any]]:
+        attachments: list[dict[str, Any]] = []
+        for spec in specs:
+            raw_bytes, file_path = self._download_telegram_file_bytes(
+                spec["file_id"],
+                expected_size=spec.get("file_size"),
+            )
+            filename = str(spec["filename"])
+            remote_name = file_path.rsplit("/", 1)[-1].strip()
+            if not spec.get("filename_explicit") and remote_name and "." in remote_name:
+                filename = remote_name
+
+            mime_type = str(spec["mime_type"])
+            if not spec.get("mime_explicit"):
+                guessed, _ = mimetypes.guess_type(file_path)
+                if guessed:
+                    mime_type = guessed
+
+            kind = str(spec["kind"])
+            if spec.get("field") == "document":
+                kind = _classify_document_kind(mime_type)
+
+            attachments.append(
+                {
+                    "kind": kind,
+                    "mime_type": mime_type,
+                    "filename": filename,
+                    "data_b64": base64.b64encode(raw_bytes).decode("ascii"),
+                    "size_bytes": len(raw_bytes),
+                }
+            )
+        return attachments
 
     def _call_json_api(
         self,
@@ -1804,9 +2191,38 @@ class TelegramBotBridge:
             "reply": reply,
         }
 
+    def _handle_media_command(self, args: str) -> dict[str, Any]:
+        token = args.strip().lower()
+        with self._state_lock:
+            if token in ("on", "1", "true", "enable"):
+                self._media_enabled = True
+                reply = (
+                    "媒体接收已开启：主人私聊直发的图片、贴纸、语音、音视频与文档将受控下载并送入对话"
+                    "（转发消息仍严格拦截）。"
+                )
+            elif token in ("off", "0", "false", "disable"):
+                self._media_enabled = False
+                reply = (
+                    "媒体接收已关闭：零媒体护盾已恢复，将拦截所有媒体与文件附件并禁用 getFile 下载。"
+                )
+            else:
+                state = "开启" if self._media_enabled else "关闭"
+                reply = f"当前媒体接收状态：{state}。用法：/media on 或 /media off"
+            current_state = self._media_enabled
+
+        self.push_text(reply)
+        return {
+            "allowed": True,
+            "handled": True,
+            "action": "command_media",
+            "media_enabled": current_state,
+            "reply": reply,
+        }
+
     def _handle_help_command(self) -> dict[str, Any]:
         with self._state_lock:
             voice_state = "开启" if self._voice_enabled else "关闭"
+            media_state = "开启" if self._media_enabled else "关闭"
         reply = "\n".join(
             [
                 "📖 Shinobu Telegram 指令速查",
@@ -1823,6 +2239,7 @@ class TelegramBotBridge:
                 "⏰ 提醒与语音",
                 "• /remind [10m|2h|HH:MM|ISO 内容]（别名 /reminders）— 查看待触发提醒或新建定时提醒",
                 f"• /voice [on|off] — 开关语音回复（当前：{voice_state}）",
+                f"• /media [on|off] — 开关图片/音视频/文档接收（当前：{media_state}）",
                 "",
                 "📡 运维与帮助",
                 "• /status — 查看系统、活跃引擎与待审批状态",
@@ -2339,7 +2756,37 @@ class TelegramBotBridge:
             "reply": new_text,
         }
 
-    def _execute_chat_turn(self, text: str) -> dict[str, Any]:
+    def _invoke_on_chat(
+        self,
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> Any:
+        atts = list(attachments) if attachments else []
+        if atts:
+            supports_attachments = False
+            try:
+                sig = inspect.signature(self._on_chat)
+                for param_name, param in sig.parameters.items():
+                    if param.kind == inspect.Parameter.VAR_KEYWORD:
+                        supports_attachments = True
+                        break
+                    if param_name == "attachments" and param.kind in (
+                        inspect.Parameter.POSITIONAL_OR_KEYWORD,
+                        inspect.Parameter.KEYWORD_ONLY,
+                    ):
+                        supports_attachments = True
+                        break
+            except (TypeError, ValueError):
+                supports_attachments = False
+            if supports_attachments:
+                return self._on_chat(text, attachments=atts)
+        return self._on_chat(text)
+
+    def _execute_chat_turn(
+        self,
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
         """Run a single chat turn with optional typing indicator and TTS push."""
         typing_stop: threading.Event | None = None
         typing_thread: threading.Thread | None = None
@@ -2363,7 +2810,7 @@ class TelegramBotBridge:
             typing_thread.start()
 
         try:
-            reply_raw = self._on_chat(text)
+            reply_raw = self._invoke_on_chat(text, attachments=attachments)
         except Exception as exc:
             if typing_stop is not None:
                 typing_stop.set()
@@ -2401,15 +2848,21 @@ class TelegramBotBridge:
             except Exception as exc:
                 logger.warning("TTS synthesis or sendVoice failed: %s", exc)
 
-        return {
+        result: dict[str, Any] = {
             "allowed": True,
             "handled": True,
             "action": "chat",
             "reply": reply_text,
             "voice_sent": voice_sent,
         }
+        if attachments:
+            result["attachments_count"] = len(attachments)
+        return result
 
-    def _chat_worker_loop(self, chat_queue: queue.Queue[str | None]) -> None:
+    def _chat_worker_loop(
+        self,
+        chat_queue: queue.Queue[tuple[str, list[dict[str, Any]]] | str | None],
+    ) -> None:
         while not self._stop_event.is_set():
             try:
                 item = chat_queue.get(timeout=0.2)
@@ -2418,7 +2871,11 @@ class TelegramBotBridge:
             try:
                 if item is None or self._stop_event.is_set():
                     break
-                self._execute_chat_turn(item)
+                if isinstance(item, tuple):
+                    item_text, item_attachments = item
+                    self._execute_chat_turn(item_text, attachments=item_attachments)
+                else:
+                    self._execute_chat_turn(item)
             except Exception as exc:
                 logger.exception(
                     "Unhandled error in Telegram chat worker: %s",
@@ -2427,7 +2884,11 @@ class TelegramBotBridge:
             finally:
                 chat_queue.task_done()
 
-    def _enqueue_chat_turn(self, text: str) -> None:
+    def _enqueue_chat_turn(
+        self,
+        text: str,
+        attachments: list[dict[str, Any]] | None = None,
+    ) -> None:
         with self._state_lock:
             if (
                 self._chat_worker_thread is None
@@ -2441,7 +2902,7 @@ class TelegramBotBridge:
                 )
                 self._chat_worker_thread = worker
                 worker.start()
-            self._chat_queue.put(text)
+            self._chat_queue.put((text, list(attachments) if attachments else []))
 
     def handle_update(
         self,
@@ -2450,7 +2911,11 @@ class TelegramBotBridge:
         async_chat: bool = False,
     ) -> dict[str, Any]:
         """Process a single Telegram Update after enforcing 4-layer isolation."""
-        allowed, reason = filter_update(update, self._allowed_chat_id_str)
+        allowed, reason = filter_update(
+            update,
+            self._allowed_chat_id_str,
+            media_enabled=self.media_enabled,
+        )
         if not allowed:
             if reason.startswith("blocked_forward"):
                 self.push_text(FORWARD_BLOCKED_NOTICE)
@@ -2491,7 +2956,10 @@ class TelegramBotBridge:
             }
 
         raw_text = msg.get("text")
-        if not isinstance(raw_text, str) or not raw_text.strip():
+        text = raw_text.strip() if isinstance(raw_text, str) else ""
+        media_specs = _extract_media_specs(msg) if self.media_enabled else []
+
+        if not text and not media_specs:
             return {
                 "allowed": True,
                 "handled": False,
@@ -2499,81 +2967,131 @@ class TelegramBotBridge:
                 "reason": "no_text",
             }
 
-        text = raw_text.strip()
-        cmd, args = _parse_command(text)
+        if text and not media_specs:
+            cmd, args = _parse_command(text)
 
-        if cmd == "/status":
+            if cmd == "/status":
+                try:
+                    status_text = _format_status_response(self._on_status())
+                    ok = True
+                except Exception as exc:
+                    ok = False
+                    err = self._redact_text(str(exc))
+                    logger.warning("/status command failed: %s", err)
+                    status_text = f"⚠️ 获取状态失败：{err}"
+                self.push_text(status_text)
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "command_status",
+                    "ok": ok,
+                    "reply": status_text,
+                }
+
+            if cmd == "/nodes":
+                try:
+                    nodes_text = _format_nodes_response(self._on_nodes())
+                    ok = True
+                except Exception as exc:
+                    ok = False
+                    err = self._redact_text(str(exc))
+                    logger.warning("/nodes command failed: %s", err)
+                    nodes_text = f"⚠️ 获取节点列表失败：{err}"
+                self.push_text(nodes_text)
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "command_nodes",
+                    "ok": ok,
+                    "reply": nodes_text,
+                }
+
+            if cmd == "/voice":
+                return self._handle_voice_command(args)
+
+            if cmd == "/media":
+                return self._handle_media_command(args)
+
+            if cmd in ("/brain", "/mode"):
+                return self._handle_brain_command(args)
+
+            if cmd in ("/think", "/effort"):
+                return self._handle_think_command(args)
+
+            if cmd == "/sleep":
+                return self._handle_sleep_command()
+
+            if cmd == "/new":
+                if self._on_new_session is not None:
+                    return self._handle_new_session_command()
+                return self._handle_sleep_command()
+
+            if cmd in ("/session", "/sessions", "/archive"):
+                return self._handle_session_command()
+
+            if cmd in ("/remind", "/reminders"):
+                return self._handle_remind_command(args)
+
+            if cmd in ("/help", "/commands"):
+                return self._handle_help_command()
+
+        attachments: list[dict[str, Any]] = []
+        chat_text = text
+        if media_specs:
+            raw_caption = msg.get("caption")
+            caption_text = raw_caption.strip() if isinstance(raw_caption, str) else ""
+            if not chat_text:
+                chat_text = caption_text
             try:
-                status_text = _format_status_response(self._on_status())
-                ok = True
+                attachments = self._download_media_attachments(media_specs)
+            except _MediaTooLargeError as exc:
+                limit_mb = exc.limit_bytes / (1024 * 1024)
+                limit_label = (
+                    f"{limit_mb:.1f} MB"
+                    if limit_mb >= 0.1
+                    else f"{exc.limit_bytes} bytes"
+                )
+                notice = (
+                    f"⚠️ 媒体文件超出大小限制（最大允许 {limit_label}），已跳过下载。"
+                    "请压缩后重试或直接发送文字。"
+                )
+                self.push_text(notice)
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "media_too_large",
+                    "reason": "media_too_large",
+                    "max_media_bytes": exc.limit_bytes,
+                    "notice_sent": True,
+                    "reply": notice,
+                }
             except Exception as exc:
-                ok = False
-                err = self._redact_text(str(exc))
-                logger.warning("/status command failed: %s", err)
-                status_text = f"⚠️ 获取状态失败：{err}"
-            self.push_text(status_text)
-            return {
-                "allowed": True,
-                "handled": True,
-                "action": "command_status",
-                "ok": ok,
-                "reply": status_text,
-            }
-
-        if cmd == "/nodes":
-            try:
-                nodes_text = _format_nodes_response(self._on_nodes())
-                ok = True
-            except Exception as exc:
-                ok = False
-                err = self._redact_text(str(exc))
-                logger.warning("/nodes command failed: %s", err)
-                nodes_text = f"⚠️ 获取节点列表失败：{err}"
-            self.push_text(nodes_text)
-            return {
-                "allowed": True,
-                "handled": True,
-                "action": "command_nodes",
-                "ok": ok,
-                "reply": nodes_text,
-            }
-
-        if cmd == "/voice":
-            return self._handle_voice_command(args)
-
-        if cmd in ("/brain", "/mode"):
-            return self._handle_brain_command(args)
-
-        if cmd in ("/think", "/effort"):
-            return self._handle_think_command(args)
-
-        if cmd == "/sleep":
-            return self._handle_sleep_command()
-
-        if cmd == "/new":
-            if self._on_new_session is not None:
-                return self._handle_new_session_command()
-            return self._handle_sleep_command()
-
-        if cmd in ("/session", "/sessions", "/archive"):
-            return self._handle_session_command()
-
-        if cmd in ("/remind", "/reminders"):
-            return self._handle_remind_command(args)
-
-        if cmd in ("/help", "/commands"):
-            return self._handle_help_command()
+                redacted = self._redact_text(str(exc)).strip() or type(exc).__name__
+                logger.warning("Telegram media download failed: %s", redacted)
+                notice = f"⚠️ 媒体附件下载失败：{redacted}"
+                self.push_text(notice)
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "media_download_error",
+                    "error": redacted[:240],
+                    "notice_sent": True,
+                    "reply": notice,
+                }
 
         if async_chat:
-            self._enqueue_chat_turn(text)
-            return {
+            self._enqueue_chat_turn(chat_text, attachments=attachments)
+            queued_res: dict[str, Any] = {
                 "allowed": True,
                 "handled": True,
                 "action": "chat_queued",
                 "queued": True,
             }
+            if attachments:
+                queued_res["attachments_count"] = len(attachments)
+            return queued_res
 
-        return self._execute_chat_turn(text)
+        return self._execute_chat_turn(chat_text, attachments=attachments)
 
     def poll_once(
         self,

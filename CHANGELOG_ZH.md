@@ -8,6 +8,28 @@
 
 ---
 
+## [1.4.0] - 2026-11-29 — 主人直发 Telegram 媒体受控放行、`/media` 热开关与云边多模态链路
+
+在严守核心零第三方依赖（`dependencies = []`）与 Telegram 禁入群、单人白名单、禁转发注入隔离边界的前提下，全链路打通 Telegram 桥接、回环守护进程、云端多模态引擎与云边混动节点之间的附件处理能力。
+
+### Telegram 主人直发媒体与热开关
+- **主人直发媒体受控放行（`shinobu_core/cloud/telegram_bridge.py`）**：
+  - 仅针对白名单主人直发消息开放受体积上限约束的媒体拉取（支持图片、语音/音频、PDF/文本/代码文档与视频）；
+  - 群组/频道消息、非白名单发送者与任何转发消息依然硬拦截，守住间接提示词注入防线。
+- **`/media [on|off]` 热开关指令**：
+  - 新增 `/media [on|off]` 内置指令，支持无需重启桥接服务即可随时查询或启停主人直发媒体拉取。
+
+### 多模态协议、云端拼装与云边转发链路
+- **结构化附件协议贯通（`shinobu_core/protocol/engine.py`, `runtime/orchestrator.py`, `server/daemon.py`）**：
+  - 为 `TurnRequest` 与守护进程 `/chat`、`/chat/stream` 接口补齐结构化多模态附件载体，保持 `L0` 系统提示词前缀冻结不受污染。
+- **云端多模态拼装与云边节点透传（`shinobu_core/engines/openai_compat.py`, `cloud/hybrid_engine.py`, `cloud/edge_node.py`）**：
+  - `OpenAICompatEngine` 支持按 MIME 自动拼装多模态 `content` 数组（文本/代码 UTF-8 内联、`audio/*` 走 `input_audio`、图片/PDF/视频走 `image_url` Data URI）；
+  - `HybridRouter` 与 `EdgeNodeServer` 完整支持附件序列化与反序列化转发。
+- **边端引擎媒体暂存区与自动清理（`shinobu_core/engines/agy_engines.py`, `server/cli.py`）**：
+  - 为 `AgyCliEngine` / `AgySdkEngine` 新增 `media_dir`（支持 `SHINOBU_MEDIA_STAGING_DIR` 与节点白名单根目录自动拼接），内置 24 小时 TTL 清理、去重 `--add-dir` 挂载与 `read_file` 查阅引导，同时保持 `agy_workspace` 工作目录隔离不变。
+
+---
+
 ## [1.3.0] - 2026-11-29 — 三大微内核认知互通合体与红队对抗安全加固
 
 在严守**核心零第三方依赖（`dependencies = []`）**、**仓间零硬耦合**与 **100% 锁定 `L0` Prompt KV 缓存前缀**的前提下，正式打通 **忍野忍（`shinobu-core`）× 零时迷子（`reiji-maigo`）× 螺旋风琴（`rasen-fuukin`）** 之间的运行时隔离墙，并完成全栈安全边界与并发一致性加固。

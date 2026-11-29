@@ -639,17 +639,23 @@ class AgySdkEngine:
         return config_cls(**filtered)
 
     @staticmethod
-    def _compose_prompt(req: TurnRequest, *, has_persisted_conversation: bool) -> str:
+    def _compose_prompt(
+        req: TurnRequest,
+        *,
+        has_persisted_conversation: bool,
+        media_footer: str = "",
+    ) -> str:
         if has_persisted_conversation or not req.history:
-            return req.user_text
+            return _append_media_footer(req.user_text, media_footer)
         lines: list[str] = []
         for msg in req.history:
             role = str(msg.get("role") or "user")
             content = str(msg.get("content") or "")
             if content:
                 lines.append(f"[{role}] {content}")
-        if req.user_text:
-            lines.append(f"[user] {req.user_text}")
+        user_part = _append_media_footer(req.user_text, media_footer)
+        if user_part:
+            lines.append(f"[user] {user_part}")
         return "\n".join(lines)
 
     async def _run_turn_async(
@@ -663,7 +669,18 @@ class AgySdkEngine:
     ) -> None:
         can_persist = self._can_persist_conversations(use_persistence)
         has_persisted = bool(can_persist and req.episode_id and req.episode_id in self._episode_conversations)
-        prompt = self._compose_prompt(req, has_persisted_conversation=has_persisted)
+        media_footer = ""
+        if req.attachments:
+            media_dir = getattr(self, "media_dir", None)
+            if media_dir is None and self.save_dir is not None:
+                media_dir = Path(self.save_dir) / "shinobu-media-inbox"
+            staged = _stage_turn_attachments(req.attachments, media_dir)
+            media_footer = _format_staged_media_footer(staged)
+        prompt = self._compose_prompt(
+            req,
+            has_persisted_conversation=has_persisted,
+            media_footer=media_footer,
+        )
         agent_cls = sdk.Agent
 
         async with agent_cls(config) as agent:
@@ -842,6 +859,157 @@ def _is_stale_conversation_error(msg: str) -> bool:
     )
 
 
+_MEDIA_STAGING_TTL_SEC: float = 86400.0
+_MEDIA_MIME_EXTS: dict[str, str] = {
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/png": ".png",
+    "image/webp": ".webp",
+    "image/gif": ".gif",
+    "image/bmp": ".bmp",
+    "audio/ogg": ".ogg",
+    "audio/opus": ".ogg",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/flac": ".flac",
+    "video/mp4": ".mp4",
+    "video/webm": ".webm",
+    "application/pdf": ".pdf",
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "application/json": ".json",
+}
+
+
+def _sanitize_media_filename(filename: str, mime_type: str = "") -> str:
+    import re
+
+    raw = (filename or "").replace("\\", "/").rsplit("/", 1)[-1].strip()
+    cleaned = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("._")
+    if len(cleaned) > 80:
+        stem, dot, ext = cleaned.rpartition(".")
+        if dot and len(ext) <= 12:
+            cleaned = f"{stem[: 80 - len(ext) - 1]}.{ext}"
+        else:
+            cleaned = cleaned[:80]
+    mime_base = (mime_type or "").lower().split(";", 1)[0].strip()
+    inferred_ext = _MEDIA_MIME_EXTS.get(mime_base, "")
+    if not cleaned:
+        return f"attachment{inferred_ext or '.bin'}"
+    if "." not in cleaned and inferred_ext:
+        cleaned = f"{cleaned}{inferred_ext}"
+    return cleaned
+
+
+def _prune_expired_staged_media(
+    media_dir: Path,
+    *,
+    ttl_sec: float = _MEDIA_STAGING_TTL_SEC,
+    now: float | None = None,
+) -> int:
+    import time
+
+    if not media_dir.exists() or not media_dir.is_dir():
+        return 0
+    cutoff = (time.time() if now is None else float(now)) - float(ttl_sec)
+    removed = 0
+    try:
+        entries = list(media_dir.iterdir())
+    except OSError:
+        return 0
+    for entry in entries:
+        try:
+            if not entry.is_file():
+                continue
+            if entry.stat().st_mtime < cutoff:
+                entry.unlink(missing_ok=True)
+                removed += 1
+        except OSError:
+            continue
+    return removed
+
+
+def _stage_turn_attachments(
+    attachments: Sequence[Any],
+    media_dir: str | Path | None,
+    *,
+    fallback_base_dir: str | Path | None = None,
+    ttl_sec: float = _MEDIA_STAGING_TTL_SEC,
+) -> list[tuple[str, str, int]]:
+    import base64
+    import tempfile
+    import time
+    import uuid
+
+    if not attachments:
+        return []
+
+    target_dir: Path | None = None
+    if media_dir is not None and str(media_dir).strip():
+        target_dir = Path(media_dir).expanduser().resolve()
+    elif fallback_base_dir is not None and str(fallback_base_dir).strip():
+        target_dir = (Path(fallback_base_dir).expanduser().resolve() / "shinobu-media-inbox").resolve()
+    else:
+        target_dir = (Path(tempfile.gettempdir()) / "shinobu-media-inbox").resolve()
+
+    pruned_dir = False
+    staged: list[tuple[str, str, int]] = []
+    for att in attachments:
+        if isinstance(att, Mapping):
+            mime = str(att.get("mime_type") or "application/octet-stream").strip() or "application/octet-stream"
+            filename = str(att.get("filename") or "")
+            data_b64 = str(att.get("data_b64") or "").strip()
+            local_path = str(att.get("local_path") or "").strip()
+            size_bytes = int(att.get("size_bytes") or 0)
+        else:
+            mime = str(getattr(att, "mime_type", "") or "application/octet-stream").strip() or "application/octet-stream"
+            filename = str(getattr(att, "filename", "") or "")
+            data_b64 = str(getattr(att, "data_b64", "") or "").strip()
+            local_path = str(getattr(att, "local_path", "") or "").strip()
+            size_bytes = int(getattr(att, "size_bytes", 0) or 0)
+
+        if data_b64:
+            raw_bytes = base64.b64decode(data_b64)
+            target_dir.mkdir(parents=True, exist_ok=True)
+            if not pruned_dir:
+                _prune_expired_staged_media(target_dir, ttl_sec=ttl_sec)
+                pruned_dir = True
+            safe_name = _sanitize_media_filename(filename, mime)
+            ts = int(time.time())
+            uid = uuid.uuid4().hex[:8]
+            dest = (target_dir / f"{ts}_{uid}_{safe_name}").resolve()
+            dest.write_bytes(raw_bytes)
+            staged.append((str(dest), mime, len(raw_bytes)))
+        elif local_path:
+            existing = Path(local_path).expanduser().resolve()
+            if existing.is_file():
+                actual_size = size_bytes or existing.stat().st_size
+                staged.append((str(existing), mime, actual_size))
+    return staged
+
+
+def _format_staged_media_footer(staged: Sequence[tuple[str, str, int]]) -> str:
+    if not staged:
+        return ""
+    lines = ["[Attached Media Files]"]
+    for abs_path, mime, size_bytes in staged:
+        lines.append(f"- {abs_path} (mime={mime}, size={size_bytes}B)")
+    lines.append("Inspect with read_file before replying.")
+    return "\n".join(lines)
+
+
+def _append_media_footer(text: str, footer: str) -> str:
+    if not footer:
+        return text
+    if not text:
+        return footer
+    return f"{text}\n\n{footer}"
+
+
 class AgyCliEngine:
     """EngineAdapter invoking the external `agy` CLI with `--output-format stream-json`."""
 
@@ -858,6 +1026,7 @@ class AgyCliEngine:
         timeout: float = 120.0,
         extra_args: Sequence[str] = (),
         add_dirs: Sequence[str | Path] = (),
+        media_dir: str | Path | None = None,
         skip_permissions: bool = False,
         settings: str | Mapping[str, Any] | None = None,
         name: str = "agy_cli",
@@ -878,12 +1047,19 @@ class AgyCliEngine:
         )
         self.timeout: float = float(timeout)
         self.extra_args: tuple[str, ...] = tuple(extra_args)
+        resolved_media_dir: Path | None = None
+        if media_dir is not None and str(media_dir).strip():
+            resolved_media_dir = Path(media_dir).expanduser().resolve()
+        self.media_dir: Path | None = resolved_media_dir
         normalized_add_dirs: list[str] = []
         seen_add_dirs: set[str] = set()
         for raw_dir in add_dirs or ():
             item = str(raw_dir).strip()
-            if item and item not in seen_add_dirs:
-                seen_add_dirs.add(item)
+            if not item:
+                continue
+            norm_key = os.path.normcase(item)
+            if norm_key not in seen_add_dirs:
+                seen_add_dirs.add(norm_key)
                 normalized_add_dirs.append(item)
         self.add_dirs: tuple[str, ...] = tuple(normalized_add_dirs)
         self.skip_permissions: bool = bool(skip_permissions)
@@ -1054,16 +1230,18 @@ class AgyCliEngine:
         *,
         has_persisted_conversation: bool = False,
         synced_tail: Sequence[Sequence[str]] | None = None,
+        media_footer: str = "",
     ) -> str:
+        user_body = _append_media_footer(req.user_text, media_footer)
         if has_persisted_conversation:
             delta_entries = _compute_history_delta(req.history, synced_tail)
             if not delta_entries:
-                return req.user_text
+                return user_body
             delta_lines = [f"{role}: {content}" for role, content in delta_entries]
             return (
                 "[Synced Context from Cloud Brain]\n"
                 + "\n".join(delta_lines)
-                + f"\n\n[Current User Message]\n{req.user_text}"
+                + f"\n\n[Current User Message]\n{user_body}"
             )
         sections: list[str] = []
         if req.system_prefix:
@@ -1076,18 +1254,43 @@ class AgyCliEngine:
             ]
             if hist_lines:
                 sections.append("[History]\n" + "\n".join(hist_lines))
-        if req.user_text:
-            sections.append(req.user_text)
+        if user_body:
+            sections.append(user_body)
         return "\n\n".join(sections)
+
+    def _cli_add_dirs(self) -> tuple[str, ...]:
+        merged: list[str] = []
+        seen: set[str] = set()
+        candidates: list[str] = list(self.add_dirs)
+        if self.media_dir is not None:
+            candidates.append(str(self.media_dir))
+        for item in candidates:
+            norm_key = os.path.normcase(item)
+            if norm_key not in seen:
+                seen.add(norm_key)
+                merged.append(item)
+        return tuple(merged)
+
+    def _stage_request_attachments(self, req: TurnRequest) -> str:
+        if not req.attachments:
+            return ""
+        staged = _stage_turn_attachments(
+            req.attachments,
+            self.media_dir,
+            fallback_base_dir=self.cwd,
+        )
+        return _format_staged_media_footer(staged)
 
     def _build_command(self, resolved_binary: str, req: TurnRequest) -> list[str]:
         saved_conv_id = self._episode_conversations.get(req.episode_id) if req.episode_id else None
         has_persisted = bool(saved_conv_id)
         synced_tail = self._get_synced_tail(req.episode_id) if has_persisted else None
+        media_footer = self._stage_request_attachments(req)
         prompt_text = self._compose_prompt(
             req,
             has_persisted_conversation=has_persisted,
             synced_tail=synced_tail,
+            media_footer=media_footer,
         )
         cmd = [
             resolved_binary,
@@ -1104,7 +1307,7 @@ class AgyCliEngine:
             cmd.extend(["--effort", eff])
         if self.agent_mode:
             cmd.extend(["--mode", self.agent_mode])
-        for extra_dir in self.add_dirs:
+        for extra_dir in self._cli_add_dirs():
             cmd.extend(["--add-dir", extra_dir])
         if self.skip_permissions:
             cmd.append("--dangerously-skip-permissions")
@@ -1138,7 +1341,7 @@ class AgyCliEngine:
             cmd.extend(["--effort", eff])
         if self.agent_mode:
             cmd.extend(["--mode", self.agent_mode])
-        for extra_dir in self.add_dirs:
+        for extra_dir in self._cli_add_dirs():
             cmd.extend(["--add-dir", extra_dir])
         if self.skip_permissions:
             cmd.append("--dangerously-skip-permissions")
@@ -1581,10 +1784,12 @@ class AgyCliEngine:
             attempt_state["reused_persistent"] = reused_existing
 
             synced_tail = self._get_synced_tail(req.episode_id) if has_persisted else None
+            media_footer = self._stage_request_attachments(req)
             prompt_text = self._compose_prompt(
                 req,
                 has_persisted_conversation=has_persisted,
                 synced_tail=synced_tail,
+                media_footer=media_footer,
             )
             payload_line = (
                 json.dumps(

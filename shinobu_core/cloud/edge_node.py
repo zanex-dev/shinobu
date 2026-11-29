@@ -645,6 +645,16 @@ class EdgeNodeServer:
             if raw_effort is not None
             else ""
         )
+        raw_attachments = payload.get("attachments")
+        attachments: list[Any] = []
+        if isinstance(raw_attachments, list) and raw_attachments:
+            from shinobu_core.protocol.engine import MediaAttachment
+
+            for item in raw_attachments:
+                if isinstance(item, MediaAttachment):
+                    attachments.append(item)
+                elif isinstance(item, Mapping):
+                    attachments.append(MediaAttachment.from_mapping(item))
         return TurnRequest(
             episode_id=str(payload.get("episode_id") or ""),
             system_prefix=str(payload.get("system_prefix") or ""),
@@ -652,6 +662,7 @@ class EdgeNodeServer:
             user_text=str(payload.get("user_text") or ""),
             tools=_deserialize_tools(payload.get("tools")),
             reasoning_effort=reasoning_effort,
+            attachments=tuple(attachments),
         )
 
     @staticmethod

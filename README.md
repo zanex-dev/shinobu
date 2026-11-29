@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.3.0-be123c" alt="Version v1.3.0" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.4.0-be123c" alt="Version v1.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/network-127.0.0.1%20%2F%20Tailscale-059669" alt="Loopback and Tailscale" />
@@ -35,7 +35,7 @@
    - **No groups**: rejects all group/supergroup/channel messages;
    - **Single-user allowlist**: only the configured owner chat ID can interact;
    - **No forwards**: ignores forwarded messages to prevent indirect prompt injection;
-   - **Zero-media / never `getFile`**: drops media attachments and never downloads user photos/files from Telegram servers.
+   - **Controlled owner-direct media + `/media [on|off]` hot toggle**: only direct media attachments from the allowlisted owner chat are fetched with size limits (toggleable anytime via `/media [on|off]`); group chats, non-allowlisted users, and forwarded injections remain strictly rejected.
 5. **Plain-Text Auditable Source Only**: Distributed strictly as readable Python source code (no closed-source binary installers).
 6. **3-Second Source Audit Command**:
 
@@ -210,6 +210,7 @@ When you are ready for an always-on companion reachable from your phone and capa
 | `/status` | Inspect runtime health, active engine, and pending approval count. |
 | `/nodes` | List currently online local PC / Colab GPU edge nodes. |
 | `/voice [on\|off]` | Check or toggle on-demand voice note replies. |
+| `/media [on\|off]` | Check or toggle owner-direct Telegram media intake (photos, voice/audio, documents, and video; groups, non-allowlisted users, and forwards stay blocked). |
 | `/remind` / `/reminders` | List pending reminders from the SQLite `timemap` schedule table. |
 | `/remind <10m\|2h\|HH:MM\|ISO> <text>` | Schedule a new reminder (relative duration, local `HH:MM`, or ISO-8601). |
 | `/help` / `/commands` | Show the grouped command quick reference, aliases, usage examples, and current voice toggle state. |

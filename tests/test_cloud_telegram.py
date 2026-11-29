@@ -353,7 +353,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
         self.assertEqual(self.chat_inputs, [])
         self.assertNotIn("getFile", self.server.methods_called())
 
-    # --- Layer 4: Zero-media blindfold shield ---
+    # --- Layer 4: Configurable zero-media shield (when disabled via /media off) ---
 
     def test_layer4_media_blocked_never_calls_getfile_or_llm(self) -> None:
         media_variants = [
@@ -363,7 +363,15 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
             ("sticker", {"file_id": "sticker_1", "emoji": "🙂"}),
             ("document", {"file_id": "doc_1", "file_name": "secret.pdf"}),
             ("video_note", {"file_id": "vnote_1", "length": 240}),
+            ("voice", {"file_id": "voice_1", "duration": 3}),
+            ("audio", {"file_id": "audio_1", "duration": 10}),
         ]
+
+        # Switch media shield on via /media off
+        off_res = self.bridge.handle_update(self._private_msg(text="/media off"))
+        self.assertEqual(off_res["action"], "command_media")
+        self.assertFalse(off_res["media_enabled"])
+        self.assertFalse(self.bridge.media_enabled)
 
         for field_name, field_value in media_variants:
             self.server.clear_requests()
@@ -371,7 +379,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
                 caption="caption must never reach LLM",
                 **{field_name: field_value},
             )
-            allowed, reason = filter_update(upd, self.OWNER_ID)
+            allowed, reason = filter_update(upd, self.OWNER_ID, media_enabled=False)
             self.assertFalse(allowed)
             self.assertEqual(reason, f"blocked_media:{field_name}")
 
@@ -387,7 +395,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
 
         self.assertEqual(self.chat_inputs, [])
 
-        # Hard physical guard against direct getFile calls
+        # Hard physical guard against direct getFile calls while media shield is active
         with self.assertRaises(PermissionError):
             self.bridge._build_api_url("getFile")
 
@@ -1660,7 +1668,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
         registered = [c["command"] for c in set_cmds[0]["json"]["commands"]]
         self.assertEqual(
             registered,
-            ["session", "new", "sleep", "brain", "think", "status", "voice", "nodes", "remind", "help"],
+            ["session", "new", "sleep", "brain", "think", "status", "voice", "media", "nodes", "remind", "help"],
         )
 
         # /remind command behavior: list, <N>m, <N>h, HH:MM (same day & next day), ISO, invalid & disabled
@@ -2069,6 +2077,461 @@ class TestTelegramProactiveRelay(unittest.TestCase):
             bridge_neg._format_remind_local_time("2026-11-29T14:30:00Z"),
             "2026-11-29 09:30",
         )
+
+
+class TestTelegramMediaPardonAndSwitch(unittest.TestCase):
+    """Tests for T02: owner direct media pardon, controlled getFile download, and /media hot switch."""
+
+    BOT_TOKEN = "987654321:MEDIA_SECRET_TOKEN_XYZ"
+    OWNER_ID = 77889900
+
+    def setUp(self) -> None:
+        import http.server
+        import socketserver
+        import threading
+
+        self.api_calls: list[dict[str, object]] = []
+        self.file_downloads: list[str] = []
+        self.file_meta_map: dict[str, dict[str, object]] = {}
+        self.file_bytes_map: dict[str, bytes] = {}
+        self.download_status_map: dict[str, int] = {}
+        test_case = self
+
+        class _MediaFakeHandler(http.server.BaseHTTPRequestHandler):
+            def log_message(self, format: str, *args: object) -> None:  # noqa: A002
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length", "0") or "0")
+                raw = self.rfile.read(length) if length > 0 else b""
+                payload = json.loads(raw.decode("utf-8")) if raw else {}
+                prefix = f"/bot{test_case.BOT_TOKEN}/"
+                method = self.path[len(prefix):] if self.path.startswith(prefix) else self.path
+                test_case.api_calls.append({"method": method, "payload": payload})
+
+                if method == "getFile":
+                    fid = str(payload.get("file_id", ""))
+                    meta = test_case.file_meta_map.get(fid)
+                    if meta is None:
+                        resp = {"ok": False, "description": f"unknown file_id: {fid}"}
+                    else:
+                        resp = {"ok": True, "result": meta}
+                else:
+                    resp = {"ok": True, "result": {"message_id": 101}}
+
+                body = json.dumps(resp).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_GET(self) -> None:
+                prefix = f"/file/bot{test_case.BOT_TOKEN}/"
+                rel = self.path[len(prefix):] if self.path.startswith(prefix) else self.path
+                test_case.file_downloads.append(rel)
+                status = test_case.download_status_map.get(rel, 200)
+                if status != 200:
+                    err = f"download failed for {self.path}".encode("utf-8")
+                    self.send_response(status)
+                    self.send_header("Content-Length", str(len(err)))
+                    self.end_headers()
+                    self.wfile.write(err)
+                    return
+                content = test_case.file_bytes_map.get(rel, b"")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/octet-stream")
+                self.send_header("Content-Length", str(len(content)))
+                self.end_headers()
+                self.wfile.write(content)
+
+        class _Server(socketserver.ThreadingMixIn, http.server.HTTPServer):
+            daemon_threads = True
+
+        self._httpd = _Server(("127.0.0.1", 0), _MediaFakeHandler)
+        port = self._httpd.server_address[1]
+        self._api_base = f"http://127.0.0.1:{port}"
+        self._thread = threading.Thread(target=self._httpd.serve_forever, daemon=True)
+        self._thread.start()
+
+        self.chat_records: list[tuple[str, list[dict[str, object]]]] = []
+        self._next_uid = 100
+
+    def tearDown(self) -> None:
+        self._httpd.shutdown()
+        self._httpd.server_close()
+
+    def _msg(self, **fields: object) -> dict[str, object]:
+        self._next_uid += 1
+        msg: dict[str, object] = {
+            "message_id": self._next_uid,
+            "chat": {"id": self.OWNER_ID, "type": "private"},
+            "from": {"id": self.OWNER_ID, "is_bot": False},
+        }
+        msg.update(fields)
+        return {"update_id": self._next_uid, "message": msg}
+
+    def _make_bridge(
+        self,
+        *,
+        on_chat: object | None = None,
+        media_enabled_default: bool = True,
+        max_media_bytes: int = 15 * 1024 * 1024,
+    ) -> TelegramBotBridge:
+        def _default_chat(text: str, attachments: list[dict[str, object]] | None = None) -> str:
+            self.chat_records.append((text, list(attachments or [])))
+            return f"ack:{text}:{len(attachments or [])}"
+
+        return TelegramBotBridge(
+            self.BOT_TOKEN,
+            self.OWNER_ID,
+            on_chat=on_chat if on_chat is not None else _default_chat,
+            on_approval_decision=lambda *a, **kw: {"ok": True},
+            on_status=lambda: {"ok": True},
+            on_nodes=lambda: [],
+            api_base=self._api_base,
+            media_enabled_default=media_enabled_default,
+            max_media_bytes=max_media_bytes,
+        )
+
+    def test_direct_photo_picks_highest_resolution_and_passes_caption_and_attachments(self) -> None:
+        import base64
+
+        hi_bytes = b"\xff\xd8\xff\xe0HI_RES_JPEG_BYTES"
+        self.file_meta_map["photo_hi"] = {
+            "file_id": "photo_hi",
+            "file_size": len(hi_bytes),
+            "file_path": "photos/file_42.jpg",
+        }
+        self.file_bytes_map["photos/file_42.jpg"] = hi_bytes
+
+        bridge = self._make_bridge()
+        self.assertTrue(bridge.media_enabled)
+        upd = self._msg(
+            caption="请帮我看下这张截图",
+            photo=[
+                {"file_id": "photo_lo", "width": 90, "height": 90, "file_size": 500},
+                {"file_id": "photo_hi", "width": 1280, "height": 720, "file_size": len(hi_bytes)},
+            ],
+        )
+        res = bridge.handle_update(upd)
+        self.assertTrue(res["allowed"])
+        self.assertTrue(res["handled"])
+        self.assertEqual(res["action"], "chat")
+        self.assertEqual(res["attachments_count"], 1)
+
+        get_file_calls = [c for c in self.api_calls if c["method"] == "getFile"]
+        self.assertEqual(len(get_file_calls), 1)
+        self.assertEqual(get_file_calls[0]["payload"], {"file_id": "photo_hi"})
+        self.assertEqual(self.file_downloads, ["photos/file_42.jpg"])
+
+        self.assertEqual(len(self.chat_records), 1)
+        text, atts = self.chat_records[0]
+        self.assertEqual(text, "请帮我看下这张截图")
+        self.assertEqual(len(atts), 1)
+        self.assertEqual(atts[0]["kind"], "image")
+        self.assertEqual(atts[0]["mime_type"], "image/jpeg")
+        self.assertEqual(atts[0]["filename"], "file_42.jpg")
+        self.assertEqual(atts[0]["size_bytes"], len(hi_bytes))
+        self.assertEqual(base64.b64decode(str(atts[0]["data_b64"])), hi_bytes)
+
+    def test_direct_tgs_sticker_prefers_thumbnail_and_other_media_types(self) -> None:
+        thumb_bytes = b"RIFF_WEBP_THUMB"
+        pdf_bytes = b"%PDF-1.7 sample"
+        voice_bytes = b"OggS_VOICE_DATA"
+        gif_bytes = b"MP4_ANIM_DATA"
+
+        self.file_meta_map["thumb_1"] = {"file_id": "thumb_1", "file_path": "thumbnails/t1.webp"}
+        self.file_bytes_map["thumbnails/t1.webp"] = thumb_bytes
+        self.file_meta_map["doc_pdf"] = {"file_id": "doc_pdf", "file_path": "documents/spec.pdf"}
+        self.file_bytes_map["documents/spec.pdf"] = pdf_bytes
+        self.file_meta_map["voice_1"] = {"file_id": "voice_1", "file_path": "voice/v1.oga"}
+        self.file_bytes_map["voice/v1.oga"] = voice_bytes
+        self.file_meta_map["anim_1"] = {"file_id": "anim_1", "file_path": "animations/a1.mp4"}
+        self.file_bytes_map["animations/a1.mp4"] = gif_bytes
+
+        bridge = self._make_bridge()
+
+        # 1) .tgs animated sticker prefers static thumbnail over animated .tgs file
+        res_sticker = bridge.handle_update(
+            self._msg(
+                sticker={
+                    "file_id": "tgs_raw_1",
+                    "is_animated": True,
+                    "thumbnail": {"file_id": "thumb_1", "width": 128, "height": 128},
+                }
+            )
+        )
+        self.assertEqual(res_sticker["action"], "chat")
+        self.assertEqual(self.chat_records[-1][0], "")
+        self.assertEqual(self.chat_records[-1][1][0]["kind"], "image")
+        self.assertEqual(self.chat_records[-1][1][0]["size_bytes"], len(thumb_bytes))
+
+        # 2) PDF document preserves original filename & mime_type
+        res_pdf = bridge.handle_update(
+            self._msg(
+                caption="总结下这份报告",
+                document={
+                    "file_id": "doc_pdf",
+                    "file_name": "annual_report.pdf",
+                    "mime_type": "application/pdf",
+                },
+            )
+        )
+        self.assertEqual(res_pdf["action"], "chat")
+        self.assertEqual(self.chat_records[-1][0], "总结下这份报告")
+        self.assertEqual(self.chat_records[-1][1][0]["kind"], "document")
+        self.assertEqual(self.chat_records[-1][1][0]["filename"], "annual_report.pdf")
+        self.assertEqual(self.chat_records[-1][1][0]["mime_type"], "application/pdf")
+
+        # 3) Voice message
+        res_voice = bridge.handle_update(
+            self._msg(voice={"file_id": "voice_1", "mime_type": "audio/ogg", "duration": 4})
+        )
+        self.assertEqual(res_voice["action"], "chat")
+        self.assertEqual(self.chat_records[-1][1][0]["kind"], "audio")
+        self.assertEqual(self.chat_records[-1][1][0]["mime_type"], "audio/ogg")
+
+        # 4) animation + duplicate document sharing file_unique_id downloads only once
+        self.api_calls.clear()
+        res_anim = bridge.handle_update(
+            self._msg(
+                animation={
+                    "file_id": "anim_1",
+                    "file_unique_id": "uniq_anim_1",
+                    "mime_type": "video/mp4",
+                    "file_name": "cat.mp4",
+                },
+                document={
+                    "file_id": "anim_1",
+                    "file_unique_id": "uniq_anim_1",
+                    "mime_type": "video/mp4",
+                    "file_name": "cat.mp4",
+                },
+            )
+        )
+        self.assertEqual(res_anim["action"], "chat")
+        self.assertEqual(len([c for c in self.api_calls if c["method"] == "getFile"]), 1)
+        self.assertEqual(len(self.chat_records[-1][1]), 1)
+        self.assertEqual(self.chat_records[-1][1][0]["kind"], "video")
+
+    def test_legacy_single_arg_on_chat_callback_fallback(self) -> None:
+        legacy_texts: list[str] = []
+        self.file_meta_map["p1"] = {"file_id": "p1", "file_path": "photos/p1.jpg"}
+        self.file_bytes_map["photos/p1.jpg"] = b"IMG"
+
+        bridge = self._make_bridge(on_chat=lambda text: (legacy_texts.append(text), "ok")[1])
+        res = bridge.handle_update(
+            self._msg(caption="legacy caption", photo=[{"file_id": "p1", "width": 10, "height": 10}])
+        )
+        self.assertEqual(res["action"], "chat")
+        self.assertEqual(legacy_texts, ["legacy caption"])
+
+    def test_layer3_forward_media_blocked_before_layer4_never_calls_getfile(self) -> None:
+        bridge = self._make_bridge(media_enabled_default=True)
+        forwarded_media = [
+            self._msg(
+                forward_origin={"type": "user", "date": 1700000000},
+                photo=[{"file_id": "fwd_p1", "width": 100, "height": 100}],
+            ),
+            self._msg(
+                forward_date=1700000000,
+                document={"file_id": "fwd_d1", "file_name": "leak.pdf"},
+            ),
+            self._msg(
+                is_automatic_forward=True,
+                voice={"file_id": "fwd_v1", "duration": 2},
+            ),
+        ]
+        for upd in forwarded_media:
+            self.api_calls.clear()
+            allowed, reason = filter_update(upd, self.OWNER_ID, media_enabled=True)
+            self.assertFalse(allowed)
+            self.assertTrue(reason.startswith("blocked_forward:"))
+
+            res = bridge.handle_update(upd)
+            self.assertFalse(res["allowed"])
+            self.assertEqual(res["action"], "blocked_forward")
+            self.assertTrue(res["reason"].startswith("blocked_forward:"))
+            methods = [c["method"] for c in self.api_calls]
+            self.assertEqual(methods, ["sendMessage"])
+            self.assertEqual(self.api_calls[0]["payload"]["text"], FORWARD_BLOCKED_NOTICE)
+            self.assertNotIn("getFile", methods)
+        self.assertEqual(self.chat_records, [])
+
+    def test_media_hot_switch_command_and_help_and_bot_commands(self) -> None:
+        self.file_meta_map["p2"] = {"file_id": "p2", "file_path": "photos/p2.jpg"}
+        self.file_bytes_map["photos/p2.jpg"] = b"JPEG_OK"
+
+        bridge = self._make_bridge()
+        cmd_names = [item["command"] for item in TelegramBotBridge._BOT_COMMANDS]
+        self.assertIn("media", cmd_names)
+
+        # Query default state -> on
+        res_q = bridge.handle_update(self._msg(text="/media"))
+        self.assertEqual(res_q["action"], "command_media")
+        self.assertTrue(res_q["media_enabled"])
+        self.assertIn("开启", res_q["reply"])
+
+        # /help reflects /media status
+        res_help = bridge.handle_update(self._msg(text="/help"))
+        self.assertIn("/media [on|off]", res_help["reply"])
+        self.assertIn("当前：开启", res_help["reply"])
+
+        # Turn off -> media blocked & getFile forbidden
+        res_off = bridge.handle_update(self._msg(text="/media off"))
+        self.assertFalse(res_off["media_enabled"])
+        self.assertFalse(bridge.media_enabled)
+        with self.assertRaises(PermissionError):
+            bridge._build_api_url("getFile")
+
+        self.api_calls.clear()
+        res_blocked = bridge.handle_update(
+            self._msg(photo=[{"file_id": "p2", "width": 100, "height": 100}])
+        )
+        self.assertFalse(res_blocked["allowed"])
+        self.assertEqual(res_blocked["action"], "blocked_media")
+        self.assertNotIn("getFile", [c["method"] for c in self.api_calls])
+
+        # Turn back on -> media flows again
+        res_on = bridge.handle_update(self._msg(text="/media on"))
+        self.assertTrue(res_on["media_enabled"])
+        self.assertTrue(bridge.media_enabled)
+        res_ok = bridge.handle_update(
+            self._msg(caption="恢复后", photo=[{"file_id": "p2", "width": 100, "height": 100}])
+        )
+        self.assertEqual(res_ok["action"], "chat")
+        self.assertEqual(len(self.chat_records), 1)
+
+    def test_media_oversize_path_traversal_and_token_redaction(self) -> None:
+        bridge = self._make_bridge(max_media_bytes=16)
+
+        # 1) Metadata file_size > limit blocks before calling getFile
+        self.api_calls.clear()
+        res_big_meta = bridge.handle_update(
+            self._msg(document={"file_id": "big_1", "file_name": "big.bin", "file_size": 1024})
+        )
+        self.assertEqual(res_big_meta["action"], "media_too_large")
+        self.assertNotIn("getFile", [c["method"] for c in self.api_calls])
+        self.assertIn("超出大小限制", res_big_meta["reply"])
+
+        # 2) Downloaded bytes > limit
+        self.file_meta_map["big_body"] = {"file_id": "big_body", "file_path": "docs/big.bin"}
+        self.file_bytes_map["docs/big.bin"] = b"X" * 64
+        res_big_body = bridge.handle_update(
+            self._msg(document={"file_id": "big_body", "file_name": "big.bin"})
+        )
+        self.assertEqual(res_big_body["action"], "media_too_large")
+
+        # 3) Unsafe file_path traversal ('..' and leading '/')
+        for bad_id, bad_path in (("bad_dot", "../secret.txt"), ("bad_slash", "/etc/passwd")):
+            self.file_downloads.clear()
+            self.file_meta_map[bad_id] = {"file_id": bad_id, "file_path": bad_path}
+            res_bad = bridge.handle_update(
+                self._msg(document={"file_id": bad_id, "file_name": "x.txt"})
+            )
+            self.assertEqual(res_bad["action"], "media_download_error")
+            self.assertEqual(self.file_downloads, [])
+
+        # 4) HTTP error during download redacts bot_token
+        self.file_meta_map["err_1"] = {"file_id": "err_1", "file_path": "docs/err.bin"}
+        self.download_status_map["docs/err.bin"] = 500
+        res_err = bridge.handle_update(
+            self._msg(document={"file_id": "err_1", "file_name": "err.bin"})
+        )
+        self.assertEqual(res_err["action"], "media_download_error")
+        self.assertNotIn(self.BOT_TOKEN, res_err["error"])
+        self.assertNotIn(self.BOT_TOKEN, res_err["reply"])
+        self.assertEqual(self.chat_records, [])
+
+    def test_async_chat_queue_delivers_media_attachments(self) -> None:
+        import threading
+
+        done = threading.Event()
+        received: list[tuple[str, list[dict[str, object]]]] = []
+
+        def _async_chat(text: str, attachments: list[dict[str, object]] | None = None) -> str:
+            received.append((text, list(attachments or [])))
+            done.set()
+            return "async ok"
+
+        self.file_meta_map["p_async"] = {"file_id": "p_async", "file_path": "photos/a.jpg"}
+        self.file_bytes_map["photos/a.jpg"] = b"ASYNC_IMG"
+        bridge = self._make_bridge(on_chat=_async_chat)
+        try:
+            res = bridge.handle_update(
+                self._msg(caption="异步带图", photo=[{"file_id": "p_async", "width": 50, "height": 50}]),
+                async_chat=True,
+            )
+            self.assertEqual(res["action"], "chat_queued")
+            self.assertEqual(res["attachments_count"], 1)
+            self.assertTrue(done.wait(timeout=3.0))
+            self.assertEqual(len(received), 1)
+            self.assertEqual(received[0][0], "异步带图")
+            self.assertEqual(received[0][1][0]["size_bytes"], len(b"ASYNC_IMG"))
+        finally:
+            bridge.stop()
+
+    def test_cli_build_telegram_bridge_attachments_and_allow_media_flags(self) -> None:
+        import os
+        from unittest import mock
+
+        from shinobu_core.server import cli as cli_mod
+
+        captured_calls: list[tuple[str, str, dict[str, object]]] = []
+
+        def _fake_http_call(
+            base: str,
+            token: str,
+            method: str,
+            path: str,
+            payload: dict[str, object] | None = None,
+            **kwargs: object,
+        ) -> bytes:
+            captured_calls.append((method, path, dict(payload or {})))
+            return json.dumps({"reply": "daemon ok"}).encode("utf-8")
+
+        with mock.patch.dict(os.environ, {"SHINOBU_TELEGRAM_ALLOW_MEDIA": "0"}, clear=False):
+            bridge_env_off = cli_mod.build_telegram_bridge(
+                bot_token=self.BOT_TOKEN,
+                allowed_chat_id=self.OWNER_ID,
+                daemon_url="http://127.0.0.1:8765",
+                daemon_token="tok",
+                api_base=self._api_base,
+            )
+            self.assertFalse(bridge_env_off.media_enabled)
+
+            # Explicit allow_media=True overrides env=0
+            bridge_override = cli_mod.build_telegram_bridge(
+                bot_token=self.BOT_TOKEN,
+                allowed_chat_id=self.OWNER_ID,
+                daemon_url="http://127.0.0.1:8765",
+                daemon_token="tok",
+                api_base=self._api_base,
+                allow_media=True,
+            )
+            self.assertTrue(bridge_override.media_enabled)
+
+        self.file_meta_map["cli_p1"] = {"file_id": "cli_p1", "file_path": "photos/c1.jpg"}
+        self.file_bytes_map["photos/c1.jpg"] = b"CLI_IMG"
+        with mock.patch.object(cli_mod, "_daemon_http_call", side_effect=_fake_http_call):
+            res = bridge_override.handle_update(
+                self._msg(caption="cli media", photo=[{"file_id": "cli_p1", "width": 10, "height": 10}])
+            )
+        self.assertEqual(res["action"], "chat")
+        self.assertEqual(len(captured_calls), 1)
+        self.assertEqual(captured_calls[0][1], "/chat")
+        self.assertEqual(captured_calls[0][2]["text"], "cli media")
+        self.assertIn("attachments", captured_calls[0][2])
+        self.assertEqual(len(captured_calls[0][2]["attachments"]), 1)
+
+        parser = cli_mod.build_parser()
+        ns_default = parser.parse_args(["telegram"])
+        ns_allow = parser.parse_args(["telegram", "--allow-media"])
+        ns_no = parser.parse_args(["telegram", "--no-media"])
+        self.assertIsNone(ns_default.allow_media)
+        self.assertTrue(ns_allow.allow_media)
+        self.assertFalse(ns_no.allow_media)
 
 
 if __name__ == "__main__":

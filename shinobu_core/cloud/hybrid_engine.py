@@ -333,6 +333,16 @@ class HybridRouterEngine:
         }
         if effective_effort:
             payload["reasoning_effort"] = effective_effort
+        if req.attachments:
+            serialized_attachments: list[dict[str, Any]] = []
+            for att in req.attachments:
+                to_dict = getattr(att, "to_dict", None)
+                if callable(to_dict):
+                    serialized_attachments.append(to_dict())
+                elif isinstance(att, Mapping):
+                    serialized_attachments.append(dict(att))
+            if serialized_attachments:
+                payload["attachments"] = serialized_attachments
         return payload
 
     @staticmethod

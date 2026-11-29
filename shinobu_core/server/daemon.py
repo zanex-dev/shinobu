@@ -13,6 +13,8 @@ Bearer token verified via `hmac.compare_digest`:
 
 from __future__ import annotations
 
+import base64
+import binascii
 import dataclasses
 from datetime import datetime, timezone
 import hmac
@@ -38,6 +40,7 @@ from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.mcp.client import McpClientManager, McpStdioClient
 from shinobu_core.mcp.server import LoopbackDaemonBackend, McpStdioServer
 from shinobu_core.memory.consolidator import compact_memory
+from shinobu_core.protocol.engine import MediaAttachment
 from shinobu_core.protocol.events import Event, EventKind
 from shinobu_core.runtime.heartbeat import HeartbeatLoop
 from shinobu_core.runtime.orchestrator import Orchestrator
@@ -63,6 +66,48 @@ logger = logging.getLogger("shinobu_core.server.daemon")
 
 LOOPBACK_HOST = "127.0.0.1"
 MAX_BODY_BYTES = 1024 * 1024  # 1 MiB safety cap
+MAX_CHAT_ATTACHMENTS = 8
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MiB decoded per attachment
+MAX_CHAT_BODY_BYTES = 224 * 1024 * 1024  # Allows up to 8 x 20 MiB base64 attachments on /chat
+
+
+def _parse_chat_attachments(raw_attachments: Any) -> tuple[MediaAttachment, ...]:
+    """Validate and normalize `/chat` JSON `attachments` payload."""
+    if raw_attachments is None:
+        return ()
+    if not isinstance(raw_attachments, list):
+        raise ValueError("attachments must be a list")
+    if len(raw_attachments) > MAX_CHAT_ATTACHMENTS:
+        raise ValueError("too many attachments")
+
+    parsed: list[MediaAttachment] = []
+    max_b64_chars = ((MAX_ATTACHMENT_BYTES // 3) + 2) * 4
+    for item in raw_attachments:
+        att = MediaAttachment.from_mapping(item)
+        if att.size_bytes > MAX_ATTACHMENT_BYTES:
+            raise ValueError("attachment exceeds size limit")
+        if att.data_b64:
+            compact_b64 = "".join(att.data_b64.split())
+            if not compact_b64:
+                raise ValueError("empty data_b64")
+            if len(compact_b64) > max_b64_chars:
+                raise ValueError("attachment exceeds size limit")
+            try:
+                decoded = base64.b64decode(compact_b64, validate=True)
+            except (ValueError, binascii.Error) as exc:
+                raise ValueError("invalid base64 attachment payload") from exc
+            decoded_len = len(decoded)
+            if decoded_len > MAX_ATTACHMENT_BYTES:
+                raise ValueError("attachment exceeds size limit")
+            att = dataclasses.replace(
+                att,
+                data_b64=compact_b64,
+                size_bytes=decoded_len,
+            )
+        elif not att.local_path:
+            raise ValueError("attachment requires data_b64 or local_path")
+        parsed.append(att)
+    return tuple(parsed)
 _AVATAR_MIME_TYPES: dict[str, str] = {
     ".svg": "image/svg+xml; charset=utf-8",
     ".png": "image/png",
@@ -891,13 +936,44 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._ctx.broker.unsubscribe(sub_queue)
 
     def _handle_chat(self) -> None:
-        body = self._read_json_body(allow_empty=False)
+        raw_cl = self.headers.get("Content-Length", "0")
+        try:
+            content_length = int(raw_cl)
+        except ValueError:
+            content_length = -1
+
+        if MAX_BODY_BYTES < content_length <= MAX_CHAT_BODY_BYTES:
+            raw_bytes = self.rfile.read(content_length)
+            try:
+                parsed_body = json.loads(raw_bytes.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            if not isinstance(parsed_body, dict):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
+                return
+            body: dict[str, Any] | None = parsed_body
+        else:
+            body = self._read_json_body(allow_empty=False)
         if body is None:
             return
+        try:
+            attachments = _parse_chat_attachments(body.get("attachments"))
+        except ValueError:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_attachments"})
+            return
+
         raw_text = body.get("text")
         if raw_text is None:
             raw_text = body.get("message")
-        if not isinstance(raw_text, str) or not raw_text.strip():
+        if raw_text is None:
+            text_str = ""
+        elif isinstance(raw_text, str):
+            text_str = raw_text
+        else:
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text_required"})
+            return
+        if not text_str.strip() and not attachments:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text_required"})
             return
 
@@ -913,7 +989,12 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             episode_id = self._ctx.orchestrator.active_episode_id or ""
             try:
                 with self._ctx.chat_lock:
-                    for ev in self._ctx.orchestrator.send_message(raw_text):
+                    turn_iter = (
+                        self._ctx.orchestrator.send_message(text_str, attachments=attachments)
+                        if attachments
+                        else self._ctx.orchestrator.send_message(text_str)
+                    )
+                    for ev in turn_iter:
                         self._ctx.publish_event(ev)
                         events_out.append(ev.to_dict())
                         if ev.episode_id:
@@ -941,7 +1022,12 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         self._start_sse_headers()
         try:
             with self._ctx.chat_lock:
-                for ev in self._ctx.orchestrator.send_message(raw_text):
+                turn_iter = (
+                    self._ctx.orchestrator.send_message(text_str, attachments=attachments)
+                    if attachments
+                    else self._ctx.orchestrator.send_message(text_str)
+                )
+                for ev in turn_iter:
                     self._ctx.publish_event(ev)
                     self.wfile.write(_format_sse_event(ev))
                     self.wfile.flush()

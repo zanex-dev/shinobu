@@ -8,6 +8,28 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.4.0] - 2026-11-29 — Owner-Direct Telegram Media Support, `/media` Toggle & Multimodal Cloud-Edge Pipeline
+
+Introduces controlled multimodal attachment support end-to-end across the Telegram bridge, loopback HTTP/SSE daemon, cloud OpenAI-compatible engine, and hybrid cloud-to-edge node pipeline while strictly preserving Telegram's group, allowlist, and forward-injection isolation boundaries.
+
+### Telegram Bridge & Runtime Hot Toggle
+- **Owner-Direct Media Pardon (`shinobu_core/cloud/telegram_bridge.py`)**:
+  - Added size-capped `getFile` intake strictly limited to direct messages from the configured allowlisted owner chat (photos, voice/audio, PDF/text/code documents, and video).
+  - Group/channel chats, non-allowlisted senders, and forwarded messages remain hard-rejected to prevent indirect prompt injection.
+- **`/media [on|off]` Runtime Toggle**:
+  - Added the `/media [on|off]` Telegram command to inspect or toggle owner-direct media downloads on the fly without restarting the bridge.
+
+### Multimodal Protocol, Cloud Engine & Edge Pipeline
+- **Structured Attachment Protocol (`shinobu_core/protocol/engine.py`, `runtime/orchestrator.py`, `server/daemon.py`)**:
+  - Extended `TurnRequest` and daemon `/chat` / `/chat/stream` endpoints with structured multimodal attachment payloads while keeping core zero-dependency (`dependencies = []`) and the `L0` system prompt prefix untouched.
+- **Cloud Multimodal Assembly & Hybrid Cloud-Edge Forwarding (`shinobu_core/engines/openai_compat.py`, `cloud/hybrid_engine.py`, `cloud/edge_node.py`)**:
+  - Updated `OpenAICompatEngine` to assemble multimodal `content` arrays (UTF-8 inline blocks for `text/*` and code files, `input_audio` for `audio/*`, and `image_url` data URIs for images, PDFs, and video).
+  - Wired attachment serialization/deserialization across `HybridRouter` -> `EdgeNodeServer` dispatch.
+- **Edge CLI/SDK Media Staging (`shinobu_core/engines/agy_engines.py`, `server/cli.py`)**:
+  - Added `media_dir` / `SHINOBU_MEDIA_STAGING_DIR` staging with automatic 24-hour TTL cleanup, deduplicated `--add-dir` mounting, and `read_file` inspection hints while preserving the isolated `agy_workspace` working directory.
+
+---
+
 ## [1.3.0] - 2026-11-29 — Tri-System Cognitive Runtime Unification & Adversarial Security Hardening
 
 Breaks down the runtime isolation wall between **`shinobu-core`**, **`reiji-maigo` (零时迷子)**, and **`rasen-fuukin` (螺旋风琴)** while preserving **zero hard cross-dependencies (`dependencies = []`)** and a **100% locked `L0` Prompt KV Cache**, alongside full-stack adversarial security and concurrency hardening.

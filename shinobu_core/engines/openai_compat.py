@@ -384,9 +384,185 @@ class OpenAICompatEngine:
                 else:
                     out_msg.pop("tool_calls", None)
             messages.append(out_msg)
-        if req.user_text:
+        if req.attachments:
+            parts = OpenAICompatEngine._build_user_multimodal_parts(
+                req.user_text,
+                req.attachments,
+            )
+            if parts:
+                messages.append({"role": "user", "content": parts})
+        elif req.user_text:
             messages.append({"role": "user", "content": req.user_text})
         return messages
+
+    _TEXT_ATTACHMENT_EXTS: frozenset[str] = frozenset(
+        {
+            ".txt",
+            ".md",
+            ".markdown",
+            ".json",
+            ".yaml",
+            ".yml",
+            ".toml",
+            ".ini",
+            ".cfg",
+            ".conf",
+            ".csv",
+            ".tsv",
+            ".xml",
+            ".html",
+            ".htm",
+            ".css",
+            ".js",
+            ".mjs",
+            ".cjs",
+            ".ts",
+            ".tsx",
+            ".jsx",
+            ".py",
+            ".pyi",
+            ".sh",
+            ".bash",
+            ".zsh",
+            ".ps1",
+            ".bat",
+            ".cmd",
+            ".sql",
+            ".rs",
+            ".go",
+            ".java",
+            ".kt",
+            ".c",
+            ".h",
+            ".cpp",
+            ".hpp",
+            ".cc",
+            ".cs",
+            ".rb",
+            ".php",
+            ".swift",
+            ".lua",
+            ".r",
+            ".log",
+            ".env",
+            ".dockerfile",
+            ".gitignore",
+        }
+    )
+
+    _TEXT_ATTACHMENT_MIMES: frozenset[str] = frozenset(
+        {
+            "application/json",
+            "application/xml",
+            "application/javascript",
+            "application/x-javascript",
+            "application/x-yaml",
+            "application/yaml",
+            "application/toml",
+            "application/x-sh",
+        }
+    )
+
+    _AUDIO_MIME_FORMATS: dict[str, str] = {
+        "audio/mpeg": "mp3",
+        "audio/mp3": "mp3",
+        "audio/wav": "wav",
+        "audio/x-wav": "wav",
+        "audio/wave": "wav",
+        "audio/ogg": "ogg",
+        "audio/opus": "ogg",
+        "audio/mp4": "m4a",
+        "audio/m4a": "m4a",
+        "audio/x-m4a": "m4a",
+        "audio/flac": "flac",
+        "audio/x-flac": "flac",
+        "audio/webm": "webm",
+        "audio/aac": "aac",
+    }
+
+    @classmethod
+    def _build_user_multimodal_parts(
+        cls,
+        user_text: str,
+        attachments: Sequence[Any],
+    ) -> list[dict[str, Any]]:
+        import base64
+        from collections.abc import Mapping
+        from pathlib import Path
+
+        parts: list[dict[str, Any]] = []
+        if user_text:
+            parts.append({"type": "text", "text": user_text})
+
+        for att in attachments:
+            if isinstance(att, Mapping):
+                mime_raw = str(att.get("mime_type") or "")
+                filename = str(att.get("filename") or "")
+                data_b64 = str(att.get("data_b64") or "").strip()
+                local_path = str(att.get("local_path") or "").strip()
+            else:
+                mime_raw = str(getattr(att, "mime_type", "") or "")
+                filename = str(getattr(att, "filename", "") or "")
+                data_b64 = str(getattr(att, "data_b64", "") or "").strip()
+                local_path = str(getattr(att, "local_path", "") or "").strip()
+
+            mime = mime_raw.lower().split(";", 1)[0].strip() or "application/octet-stream"
+            if not data_b64 and local_path:
+                try:
+                    raw_file = Path(local_path).expanduser().read_bytes()
+                    data_b64 = base64.b64encode(raw_file).decode("ascii")
+                except OSError:
+                    data_b64 = ""
+
+            if not data_b64:
+                label = filename or "attachment"
+                parts.append({"type": "text", "text": f"[Attached file: {label} ({mime})]"})
+                continue
+
+            suffix = Path(filename).suffix.lower() if filename else ""
+            is_text = (
+                mime.startswith("text/")
+                or mime in cls._TEXT_ATTACHMENT_MIMES
+                or suffix in cls._TEXT_ATTACHMENT_EXTS
+            )
+            if is_text:
+                try:
+                    decoded = base64.b64decode(data_b64).decode("utf-8", errors="replace")
+                except Exception:
+                    decoded = ""
+                label = filename or "attachment.txt"
+                parts.append(
+                    {
+                        "type": "text",
+                        "text": f"[Attached file: {label} ({mime})]\n{decoded}",
+                    }
+                )
+            elif mime.startswith("audio/"):
+                fmt = cls._AUDIO_MIME_FORMATS.get(mime)
+                if not fmt:
+                    subtype = mime.split("/", 1)[1].strip()
+                    if subtype.startswith("x-"):
+                        subtype = subtype[2:]
+                    fmt = subtype or (suffix.lstrip(".") if suffix else "mp3")
+                parts.append(
+                    {
+                        "type": "input_audio",
+                        "input_audio": {
+                            "data": data_b64,
+                            "format": fmt,
+                        },
+                    }
+                )
+            else:
+                parts.append(
+                    {
+                        "type": "image_url",
+                        "image_url": {
+                            "url": f"data:{mime};base64,{data_b64}",
+                        },
+                    }
+                )
+        return parts
 
     @staticmethod
     def _build_tools(tools: Sequence[ToolSpec]) -> list[dict[str, Any]]:

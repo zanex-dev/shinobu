@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.3.0-be123c" alt="Version v1.3.0" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.4.0-be123c" alt="Version v1.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/network-127.0.0.1%20%2F%20Tailscale-059669" alt="Loopback and Tailscale" />
@@ -35,7 +35,7 @@
    - **禁入群**：拒绝一切群组、超级群组与频道消息；
    - **单人白名单**：仅放行配置的主人 Chat ID；
    - **禁转发**：拦截转发消息，防范间接提示词注入；
-   - **零媒体永不 `getFile`**：丢弃媒体附件，永不向 Telegram 拉取你的私密图片或文件。
+   - **主人直发媒体受控放行 + `/media [on|off]` 热开关**：仅放行白名单主人直发且受体积上限约束的媒体附件，支持随时用 `/media [on|off]` 热开关控制；群聊、非白名单与转发注入仍严禁放行。
 5. **纯明文源码发布**：官方仅发布可直接审查的明文 Python 源码，不提供闭源二进制安装包。
 6. **3 秒源码体检命令**：
 
@@ -210,6 +210,7 @@ shinobu avatar --source ./my_avatars --name custom
 | `/status` | 查看云端运行状态、活跃引擎与待审批数量。 |
 | `/nodes` | 查看当前在线的本机 PC / Colab GPU 节点。 |
 | `/voice [on\|off]` | 查看或按需开关语音条回复。 |
+| `/media [on\|off]` | 查看或热开关主人直发媒体附件接收（支持图片、语音/音频、文档与视频；群聊、非白名单与转发仍严禁放行）。 |
 | `/remind` / `/reminders` | 查看 SQLite `timemap` 中的待触发提醒列表。 |
 | `/remind <10m\|2h\|HH:MM\|ISO> <内容>` | 新建提醒（支持相对时长、本地 `HH:MM` 自动顺延次日、或 ISO-8601）。 |
 | `/help` / `/commands` | 分组查看全部可用指令、别名、参数用法及当前语音开关状态。 |

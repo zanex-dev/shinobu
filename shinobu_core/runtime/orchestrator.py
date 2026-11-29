@@ -17,7 +17,7 @@ import logging
 from pathlib import Path
 import re
 import time
-from typing import Any, Callable, Iterator
+from typing import Any, Callable, Iterator, Sequence
 import uuid
 
 from shinobu_core.core.kernel import ShinobuKernel, default_home
@@ -25,7 +25,7 @@ from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.memory.consolidator import ConsolidationResult, consolidate_episode
 from shinobu_core.memory.store import MemoryStore
 from shinobu_core.memory.tools import build_memory_tools
-from shinobu_core.protocol.engine import EngineAdapter, ToolSpec, TurnRequest
+from shinobu_core.protocol.engine import EngineAdapter, MediaAttachment, ToolSpec, TurnRequest
 from shinobu_core.protocol.events import Event
 from shinobu_core.runtime.classifier import EFFORT_RANK, ratchet_effort
 from shinobu_core.soul.loader import ensure_soul_files, load_soul
@@ -928,16 +928,37 @@ class Orchestrator:
     # Streaming conversation + append-only trailing tool loop
     # ------------------------------------------------------------------
 
-    def send_message(self, user_text: str) -> Iterator[Event]:
+    def send_message(
+        self,
+        user_text: str = "",
+        *,
+        attachments: Sequence[MediaAttachment] = (),
+    ) -> Iterator[Event]:
         """
         Send a user message in the active episode and yield streaming `Event`s.
 
         Supports up to `max_tool_rounds` (default 4) append-only trailing tool
         execution rounds while keeping the episode's `system_prefix` untouched.
         """
+        normalized_attachments = tuple(attachments or ())
+        for att in normalized_attachments:
+            if not isinstance(att, MediaAttachment):
+                raise TypeError("attachments must contain MediaAttachment instances")
+
         text = str(user_text or "").strip()
-        if not text:
+        if not text and not normalized_attachments:
             raise ValueError("user_text must be a non-empty string")
+        if not text:
+            text = "[User sent media attachment(s)]"
+
+        if normalized_attachments:
+            attachment_summary = "\n".join(
+                f"[Attachment: {att.filename} ({att.mime_type}, {att.size_bytes}B)]"
+                for att in normalized_attachments
+            )
+            stored_user_text = f"{text}\n{attachment_summary}"
+        else:
+            stored_user_text = text
 
         self.check_and_archive_inactive()
 
@@ -953,8 +974,8 @@ class Orchestrator:
             if row["role"] != "tool"
         ]
 
-        # Persist incoming user turn immediately (append-only, raw text only).
-        self.store.append_turn(ep_id, "user", text)
+        # Persist incoming user turn immediately (append-only, compact attachment summaries only).
+        self.store.append_turn(ep_id, "user", stored_user_text)
         self._touch_activity(ep_id)
 
         superseded = self._collect_superseded_builtin_tools()
@@ -998,6 +1019,7 @@ class Orchestrator:
                 if round_idx == 0:
                     effective_effort = self._resolve_turn_effort(text, working_history)
                 req_user_text = initial_user_text if round_idx == 0 else ""
+                req_attachments = normalized_attachments if round_idx == 0 else ()
                 req = TurnRequest(
                     episode_id=ep_id,
                     system_prefix=frozen_prefix_text,
@@ -1005,6 +1027,7 @@ class Orchestrator:
                     user_text=req_user_text,
                     tools=tools,
                     reasoning_effort=effective_effort,
+                    attachments=req_attachments,
                 )
 
                 round_text_parts: list[str] = []
@@ -1035,7 +1058,7 @@ class Orchestrator:
 
                 tool_rounds += 1
                 if not user_pushed_to_history:
-                    working_history.append({"role": "user", "content": text})
+                    working_history.append({"role": "user", "content": stored_user_text})
                     user_pushed_to_history = True
 
                 normalized_calls: list[dict[str, Any]] = []

@@ -25,7 +25,7 @@ from shinobu_core.engines import (
     OpenAICompatEngine,
     create_engine,
 )
-from shinobu_core.protocol.engine import EngineAdapter, ToolSpec, TurnRequest
+from shinobu_core.protocol.engine import EngineAdapter, MediaAttachment, ToolSpec, TurnRequest
 
 
 def _sample_tool() -> ToolSpec:
@@ -3382,6 +3382,304 @@ class TestRound3EngineHardening(unittest.TestCase):
 
         self.assertIn("HTTP 401", str(ctx_plain.exception))
         self.assertEqual(len(seen_auths_3), 1)
+
+
+class TestMultimodalAndMediaStaging(unittest.TestCase):
+    def test_openai_compat_build_messages_multimodal_parts(self) -> None:
+        import base64
+
+        plain_req = TurnRequest(
+            episode_id="ep-mm-0",
+            system_prefix="sys",
+            history=[],
+            user_text="hello plain",
+        )
+        plain_msgs = OpenAICompatEngine._build_messages(plain_req)
+        self.assertEqual(plain_msgs[-1], {"role": "user", "content": "hello plain"})
+
+        img_b64 = base64.b64encode(b"\x89PNG\r\n\x1a\nfake").decode("ascii")
+        pdf_b64 = base64.b64encode(b"%PDF-1.7 fake").decode("ascii")
+        aud_b64 = base64.b64encode(b"OggSfake").decode("ascii")
+        txt_b64 = base64.b64encode("你好，文本内容".encode("utf-8")).decode("ascii")
+        py_b64 = base64.b64encode(b"print('hi')\n").decode("ascii")
+
+        req = TurnRequest(
+            episode_id="ep-mm-1",
+            system_prefix="sys",
+            history=[],
+            user_text="请分析这些附件",
+            attachments=(
+                MediaAttachment(
+                    kind="photo",
+                    mime_type="image/png",
+                    filename="shot.png",
+                    data_b64=img_b64,
+                    size_bytes=12,
+                ),
+                MediaAttachment(
+                    kind="document",
+                    mime_type="application/pdf",
+                    filename="paper.pdf",
+                    data_b64=pdf_b64,
+                    size_bytes=13,
+                ),
+                MediaAttachment(
+                    kind="voice",
+                    mime_type="audio/ogg",
+                    filename="voice.ogg",
+                    data_b64=aud_b64,
+                    size_bytes=8,
+                ),
+                MediaAttachment(
+                    kind="document",
+                    mime_type="text/plain",
+                    filename="notes.txt",
+                    data_b64=txt_b64,
+                    size_bytes=21,
+                ),
+                MediaAttachment(
+                    kind="document",
+                    mime_type="application/octet-stream",
+                    filename="demo.py",
+                    data_b64=py_b64,
+                    size_bytes=12,
+                ),
+            ),
+        )
+        msgs = OpenAICompatEngine._build_messages(req)
+        self.assertEqual(msgs[0], {"role": "system", "content": "sys"})
+        user_msg = msgs[-1]
+        self.assertEqual(user_msg["role"], "user")
+        parts = user_msg["content"]
+        self.assertIsInstance(parts, list)
+        self.assertEqual(len(parts), 6)
+        self.assertEqual(parts[0], {"type": "text", "text": "请分析这些附件"})
+        self.assertEqual(
+            parts[1],
+            {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{img_b64}"}},
+        )
+        self.assertEqual(
+            parts[2],
+            {"type": "image_url", "image_url": {"url": f"data:application/pdf;base64,{pdf_b64}"}},
+        )
+        self.assertEqual(
+            parts[3],
+            {"type": "input_audio", "input_audio": {"data": aud_b64, "format": "ogg"}},
+        )
+        self.assertEqual(parts[4]["type"], "text")
+        self.assertIn("notes.txt", parts[4]["text"])
+        self.assertIn("你好，文本内容", parts[4]["text"])
+        self.assertEqual(parts[5]["type"], "text")
+        self.assertIn("demo.py", parts[5]["text"])
+        self.assertIn("print('hi')", parts[5]["text"])
+
+    def test_agy_cli_media_dir_add_dirs_staging_and_ttl_cleanup(self) -> None:
+        import base64
+        import re
+        import time
+
+        with tempfile.TemporaryDirectory() as tmp:
+            workspace_dir = Path(tmp) / "runtime" / "agy_workspace"
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            media_dir = Path(tmp) / "shinobu-media-inbox"
+            media_dir.mkdir(parents=True, exist_ok=True)
+
+            expired_file = media_dir / "old_expired.png"
+            expired_file.write_bytes(b"old")
+            old_ts = time.time() - 90000.0
+            os.utime(expired_file, (old_ts, old_ts))
+
+            fresh_file = media_dir / "recent_keep.png"
+            fresh_file.write_bytes(b"fresh")
+
+            engine = AgyCliEngine(
+                binary="agy",
+                cwd=str(workspace_dir),
+                add_dirs=(str(media_dir.resolve()),),
+                media_dir=media_dir,
+            )
+            self.assertEqual(engine.cwd, str(workspace_dir))
+            self.assertEqual(engine.media_dir, media_dir.resolve())
+            self.assertEqual(engine._cli_add_dirs().count(str(media_dir.resolve())), 1)
+            persist_cmd = engine._build_persistent_command("agy")
+            self.assertEqual(persist_cmd.count("--add-dir"), 1)
+            self.assertEqual(persist_cmd[persist_cmd.index("--add-dir") + 1], str(media_dir.resolve()))
+
+            raw_img = b"\x89PNG\r\n\x1a\nhello-media"
+            att = MediaAttachment(
+                kind="photo",
+                mime_type="image/png",
+                filename="../../unsafe name!.png",
+                data_b64=base64.b64encode(raw_img).decode("ascii"),
+                size_bytes=len(raw_img),
+            )
+            req = TurnRequest(
+                episode_id="ep-agy-media",
+                system_prefix="",
+                history=[],
+                user_text="看看这张图",
+                attachments=(att,),
+            )
+            cmd = engine._build_command("agy", req)
+            self.assertIn("--add-dir", cmd)
+            add_dir_idx = cmd.index("--add-dir")
+            self.assertEqual(cmd[add_dir_idx + 1], str(media_dir.resolve()))
+
+            prompt_idx = cmd.index("-p")
+            prompt_text = cmd[prompt_idx + 1]
+            self.assertIn("看看这张图", prompt_text)
+            self.assertIn("[Attached Media Files]", prompt_text)
+            self.assertIn("Inspect with read_file before replying.", prompt_text)
+            self.assertIn(f"(mime=image/png, size={len(raw_img)}B)", prompt_text)
+
+            self.assertFalse(expired_file.exists())
+            self.assertTrue(fresh_file.exists())
+
+            staged_files = [p for p in media_dir.iterdir() if p.name != "recent_keep.png"]
+            self.assertEqual(len(staged_files), 1)
+            staged = staged_files[0]
+            self.assertRegex(staged.name, r"^\d+_[0-9a-f]{8}_unsafe_name_\.png$")
+            self.assertEqual(staged.read_bytes(), raw_img)
+            self.assertIn(str(staged.resolve()), prompt_text)
+
+    def test_agy_cli_persistent_mode_stages_attachments(self) -> None:
+        import base64
+
+        with tempfile.TemporaryDirectory() as tmp:
+            media_dir = Path(tmp) / "media_inbox"
+            workspace_dir = Path(tmp) / "agy_workspace"
+            workspace_dir.mkdir(parents=True, exist_ok=True)
+            engine = AgyCliEngine(
+                binary="agy",
+                cwd=str(workspace_dir),
+                media_dir=media_dir,
+                persistent=True,
+            )
+
+            captured_stdin = io.StringIO()
+            fake_stdout = io.StringIO(
+                json.dumps({"event": "message", "content": "已查看图片"})
+                + "\n"
+                + json.dumps({"event": "result", "conversation_id": "conv-mm-1"})
+                + "\n"
+            )
+
+            class _FakeProc:
+                def __init__(self) -> None:
+                    self.stdin = captured_stdin
+                    self.stdout = fake_stdout
+                    self.stderr = io.StringIO("")
+
+                def poll(self) -> int | None:
+                    return None
+
+            raw_bytes = b"audio-bytes"
+            req = TurnRequest(
+                episode_id="ep-persist-mm",
+                system_prefix="",
+                history=[],
+                user_text="听一下这段语音",
+                attachments=(
+                    MediaAttachment(
+                        kind="voice",
+                        mime_type="audio/ogg",
+                        filename="clip.ogg",
+                        data_b64=base64.b64encode(raw_bytes).decode("ascii"),
+                        size_bytes=len(raw_bytes),
+                    ),
+                ),
+            )
+            fake_proc = _FakeProc()
+            with mock.patch.object(
+                engine,
+                "_ensure_persistent_process",
+                return_value=(fake_proc, False, False, []),
+            ):
+                chunks = list(engine._stream_persistent_attempt("agy", req, {}))
+
+            self.assertTrue(any(c.delta == "已查看图片" for c in chunks))
+            sent_payload = json.loads(captured_stdin.getvalue().strip())
+            sent_content = sent_payload["message"]["content"]
+            self.assertIn("听一下这段语音", sent_content)
+            self.assertIn("[Attached Media Files]", sent_content)
+            self.assertIn("mime=audio/ogg", sent_content)
+            self.assertIn("Inspect with read_file before replying.", sent_content)
+            staged_files = list(media_dir.iterdir())
+            self.assertEqual(len(staged_files), 1)
+            self.assertEqual(staged_files[0].read_bytes(), raw_bytes)
+            self.assertIn(str(staged_files[0].resolve()), sent_content)
+
+    def test_agy_sdk_stages_attachments_into_prompt(self) -> None:
+        import asyncio
+        import base64
+        import queue
+
+        with tempfile.TemporaryDirectory() as tmp:
+            save_dir = Path(tmp) / "sdk_save"
+            engine = AgySdkEngine(mode="gemini", model="gemini-2.5-flash", save_dir=str(save_dir))
+            captured_prompts: list[str] = []
+
+            class _FakeResponse:
+                def stream(self) -> Any:
+                    async def _gen() -> Any:
+                        yield types.SimpleNamespace(text="ok")
+
+                    return _gen()
+
+            class _FakeAgent:
+                conversation_id = "sdk-conv-1"
+
+                def __init__(self, _cfg: Any) -> None:
+                    pass
+
+                async def __aenter__(self) -> "_FakeAgent":
+                    return self
+
+                async def __aexit__(self, *args: Any) -> None:
+                    return None
+
+                async def chat(self, prompt: str) -> _FakeResponse:
+                    captured_prompts.append(prompt)
+                    return _FakeResponse()
+
+            fake_sdk = types.SimpleNamespace(Agent=_FakeAgent)
+            raw_pdf = b"%PDF-1.7 sdk-test"
+            req = TurnRequest(
+                episode_id="ep-sdk-mm",
+                system_prefix="",
+                history=[],
+                user_text="总结一下 PDF",
+                attachments=(
+                    MediaAttachment(
+                        kind="document",
+                        mime_type="application/pdf",
+                        filename="doc.pdf",
+                        data_b64=base64.b64encode(raw_pdf).decode("ascii"),
+                        size_bytes=len(raw_pdf),
+                    ),
+                ),
+            )
+            emit_q: queue.Queue[Any] = queue.Queue()
+            asyncio.run(
+                engine._run_turn_async(
+                    fake_sdk,
+                    object(),
+                    req,
+                    emit_q,
+                    use_persistence=True,
+                )
+            )
+            self.assertEqual(len(captured_prompts), 1)
+            prompt = captured_prompts[0]
+            self.assertIn("总结一下 PDF", prompt)
+            self.assertIn("[Attached Media Files]", prompt)
+            self.assertIn("mime=application/pdf", prompt)
+            self.assertIn("Inspect with read_file before replying.", prompt)
+            inbox = save_dir / "shinobu-media-inbox"
+            staged = list(inbox.iterdir())
+            self.assertEqual(len(staged), 1)
+            self.assertEqual(staged[0].read_bytes(), raw_pdf)
+            self.assertIn(str(staged[0].resolve()), prompt)
 
 
 if __name__ == "__main__":
