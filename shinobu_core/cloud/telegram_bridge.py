@@ -739,6 +739,10 @@ class TelegramBotBridge:
         max_media_bytes: int = 15 * 1024 * 1024,
         typing_indicator: bool = False,
         typing_refresh_sec: float = 4.0,
+        ack_before_execute: bool = False,
+        ack_delay_sec: float = 15.0,
+        progress_heartbeat_sec: float = 45.0,
+        ack_text: str = "⏳ 已收到，正在处理中，请稍候…",
         quiet_hours: str = "01:00-08:00",
         tz_offset_hours: float = 8.0,
         proactive_cooldown_sec: float = 300.0,
@@ -783,6 +787,10 @@ class TelegramBotBridge:
         self._max_media_bytes = max(1, int(max_media_bytes))
         self._typing_indicator = bool(typing_indicator)
         self._typing_refresh_sec = max(0.05, float(typing_refresh_sec))
+        self._ack_before_execute = bool(ack_before_execute)
+        self._ack_delay_sec = max(0.0, float(ack_delay_sec))
+        self._progress_heartbeat_sec = max(0.0, float(progress_heartbeat_sec))
+        self._ack_text = str(ack_text or "⏳ 已收到，正在处理中，请稍候…").strip() or "⏳ 已收到，正在处理中，请稍候…"
         self._offset: int = 0
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
@@ -2152,6 +2160,46 @@ class TelegramBotBridge:
                 self._redact_text(str(exc)),
             )
 
+    def _safe_send_progress_ack(self, text: str) -> tuple[bool, int | None]:
+        try:
+            resp = self.push_text(text)
+            result = resp.get("result") if isinstance(resp, dict) else None
+            raw_msg_id = result.get("message_id") if isinstance(result, dict) else None
+            msg_id = (
+                raw_msg_id
+                if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool)
+                else None
+            )
+            return True, msg_id
+        except Exception as exc:
+            logger.debug(
+                "sendMessage(progress ack) failed (ignored): %s",
+                self._redact_text(str(exc)),
+            )
+            return False, None
+
+    def _safe_edit_progress_ack(self, message_id: int, text: str) -> bool:
+        try:
+            self._call_json_api(
+                "editMessageText",
+                {
+                    "chat_id": self._allowed_chat_id,
+                    "message_id": message_id,
+                    "text": text,
+                    "disable_web_page_preview": True,
+                },
+            )
+            return True
+        except Exception as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            logger.debug(
+                "editMessageText(progress heartbeat, message_id=%s) failed (ignored): %s",
+                message_id,
+                self._redact_text(str(exc)),
+            )
+            return False
+
     def _safe_answer_callback(self, callback_query_id: str, text: str) -> None:
         try:
             self._call_json_api(
@@ -2470,6 +2518,11 @@ class TelegramBotBridge:
                 "⚠️ 对话暂时失败：云端模型服务暂时不可用（HTTP 503），"
                 "请稍候再试或发 /brain 切回自动混动。"
             )
+        if "timed out" in lower or "timeout" in lower:
+            return (
+                "⚠️ 本轮任务处理超时：后端长时间未返回新进展。"
+                "若刚才涉及写文件或执行命令，建议先确认状态，避免重复触发。"
+            )
         return f"⚠️ 对话暂时失败：{redacted[:240]}"
 
     def _parse_new_session_result(self, raw: Any) -> tuple[bool, str, str]:
@@ -2783,9 +2836,24 @@ class TelegramBotBridge:
         text: str,
         attachments: list[dict[str, Any]] | None = None,
     ) -> dict[str, Any]:
-        """Run a single chat turn with optional typing indicator and TTS push."""
+        """Run a single chat turn with optional ACK-before-execute, progress heartbeat, typing, and TTS."""
+        turn_started = time.monotonic()
         typing_stop: threading.Event | None = None
         typing_thread: threading.Thread | None = None
+        progress_stop: threading.Event | None = None
+        progress_thread: threading.Thread | None = None
+        progress_state: dict[str, Any] = {
+            "ack_sent": False,
+            "ack_message_id": None,
+            "progress_updates": 0,
+        }
+
+        if self._ack_before_execute:
+            sent, msg_id = self._safe_send_progress_ack(self._ack_text)
+            if sent:
+                progress_state["ack_sent"] = True
+                progress_state["ack_message_id"] = msg_id
+
         if self._typing_indicator:
             self._safe_send_typing()
             typing_stop = threading.Event()
@@ -2805,15 +2873,68 @@ class TelegramBotBridge:
             )
             typing_thread.start()
 
+        need_delayed_ack = (not progress_state["ack_sent"]) and self._ack_delay_sec > 0.0
+        need_heartbeat = self._progress_heartbeat_sec > 0.0
+        if need_delayed_ack or need_heartbeat:
+            progress_stop = threading.Event()
+            first_wait = self._ack_delay_sec if need_delayed_ack else self._progress_heartbeat_sec
+            heartbeat_interval = self._progress_heartbeat_sec
+
+            def _progress_loop() -> None:
+                assert progress_stop is not None
+                wait_sec = first_wait
+                while wait_sec > 0.0 and not progress_stop.wait(wait_sec):
+                    if self._stop_event.is_set():
+                        break
+                    elapsed_sec = max(1, int(round(time.monotonic() - turn_started)))
+                    if not progress_state["ack_sent"]:
+                        ack_msg = f"⏳ 任务处理中，仍在持续执行（已耗时 {elapsed_sec}s），请稍候…"
+                        sent_ok, msg_id = self._safe_send_progress_ack(ack_msg)
+                        if sent_ok:
+                            progress_state["ack_sent"] = True
+                            progress_state["ack_message_id"] = msg_id
+                    else:
+                        hb_msg = f"⏳ 仍在持续处理中（已耗时 {elapsed_sec}s），请稍候…"
+                        existing_id = progress_state.get("ack_message_id")
+                        if isinstance(existing_id, int):
+                            if self._safe_edit_progress_ack(existing_id, hb_msg):
+                                progress_state["progress_updates"] += 1
+                        else:
+                            sent_ok, msg_id = self._safe_send_progress_ack(hb_msg)
+                            if sent_ok:
+                                progress_state["ack_message_id"] = msg_id
+                                progress_state["progress_updates"] += 1
+                    self._safe_send_typing()
+                    if heartbeat_interval <= 0.0:
+                        break
+                    wait_sec = heartbeat_interval
+
+            progress_thread = threading.Thread(
+                target=_progress_loop,
+                name="shinobu-tg-progress",
+                daemon=True,
+            )
+            progress_thread.start()
+
+        def _stop_background_indicators() -> None:
+            nonlocal typing_stop, typing_thread, progress_stop, progress_thread
+            if progress_stop is not None:
+                progress_stop.set()
+            if typing_stop is not None:
+                typing_stop.set()
+            if progress_thread is not None:
+                progress_thread.join(timeout=1.0)
+            if typing_thread is not None:
+                typing_thread.join(timeout=1.0)
+            progress_stop = None
+            progress_thread = None
+            typing_stop = None
+            typing_thread = None
+
         try:
             reply_raw = self._invoke_on_chat(text, attachments=attachments)
         except Exception as exc:
-            if typing_stop is not None:
-                typing_stop.set()
-            if typing_thread is not None:
-                typing_thread.join(timeout=1.0)
-            typing_stop = None
-            typing_thread = None
+            _stop_background_indicators()
             redacted = self._redact_text(str(exc)).strip() or type(exc).__name__
             logger.exception("Telegram chat handler failed: %s", redacted)
             try:
@@ -2827,10 +2948,7 @@ class TelegramBotBridge:
                 "error": redacted[:240],
             }
         finally:
-            if typing_stop is not None:
-                typing_stop.set()
-            if typing_thread is not None:
-                typing_thread.join(timeout=1.0)
+            _stop_background_indicators()
         reply_text = _coerce_text(reply_raw)
         self.push_text(reply_text)
 
@@ -2853,6 +2971,10 @@ class TelegramBotBridge:
         }
         if attachments:
             result["attachments_count"] = len(attachments)
+        if progress_state["ack_sent"]:
+            result["ack_sent"] = True
+        if progress_state["progress_updates"] > 0:
+            result["progress_updates"] = int(progress_state["progress_updates"])
         return result
 
     def _chat_worker_loop(
@@ -3118,6 +3240,8 @@ class TelegramBotBridge:
             update_id = item.get("update_id")
             if isinstance(update_id, int):
                 with self._state_lock:
+                    if update_id < self._offset:
+                        continue
                     if update_id + 1 > self._offset:
                         self._offset = update_id + 1
             try:

@@ -17,7 +17,7 @@ import threading
 import time
 import uuid
 from pathlib import Path
-from typing import Any, Iterator, Mapping, Sequence
+from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.protocol.engine import ToolSpec, TurnChunk, TurnRequest
@@ -1010,6 +1010,132 @@ def _append_media_footer(text: str, footer: str) -> str:
     return f"{text}\n\n{footer}"
 
 
+class _ActivityWatchdog:
+    """Thread-safe sliding inactivity watchdog with optional max wall-clock cap."""
+
+    def __init__(
+        self,
+        idle_timeout: float,
+        on_timeout: Callable[[str], None],
+        *,
+        max_timeout: float | None = None,
+    ) -> None:
+        self._idle_timeout = float(idle_timeout)
+        self._max_timeout = (
+            float(max_timeout)
+            if max_timeout is not None and float(max_timeout) > 0.0
+            else None
+        )
+        self._on_timeout = on_timeout
+        self._lock = threading.Lock()
+        self._timer: threading.Timer | None = None
+        self._generation: int = 0
+        self._started_at: float | None = None
+        self._cancelled: bool = False
+        self._timed_out = threading.Event()
+        self._reason: str = ""
+
+    @property
+    def timed_out(self) -> bool:
+        return self._timed_out.is_set()
+
+    @property
+    def reason(self) -> str:
+        with self._lock:
+            return self._reason
+
+    def _compute_delay_locked(self, now: float) -> tuple[float | None, str]:
+        idle_val = self._idle_timeout if self._idle_timeout > 0.0 else None
+        max_rem: float | None = None
+        if self._max_timeout is not None and self._started_at is not None:
+            max_rem = self._max_timeout - (now - self._started_at)
+        if idle_val is None and max_rem is None:
+            return None, ""
+        if idle_val is None:
+            return max(0.0, float(max_rem or 0.0)), "max_turn"
+        if max_rem is None:
+            return idle_val, "idle"
+        if max_rem <= idle_val:
+            return max(0.0, max_rem), "max_turn"
+        return idle_val, "idle"
+
+    def _schedule_locked(self, now: float) -> bool:
+        if self._cancelled or self._timed_out.is_set():
+            return False
+        if self._timer is not None:
+            self._timer.cancel()
+            self._timer = None
+        delay, reason = self._compute_delay_locked(now)
+        if delay is None:
+            return False
+        if delay <= 0.0:
+            self._reason = reason
+            self._timed_out.set()
+            return True
+        self._generation += 1
+        gen = self._generation
+
+        def _fire() -> None:
+            should_invoke = False
+            with self._lock:
+                if (
+                    not self._cancelled
+                    and not self._timed_out.is_set()
+                    and gen == self._generation
+                ):
+                    self._reason = reason
+                    self._timed_out.set()
+                    self._timer = None
+                    should_invoke = True
+            if should_invoke:
+                self._on_timeout(reason)
+
+        timer = threading.Timer(delay, _fire)
+        timer.daemon = True
+        self._timer = timer
+        timer.start()
+        return False
+
+    def start(self) -> None:
+        now = time.monotonic()
+        fire_now = False
+        reason = ""
+        with self._lock:
+            self._started_at = now
+            fire_now = self._schedule_locked(now)
+            reason = self._reason
+        if fire_now:
+            self._on_timeout(reason)
+
+    def touch(self) -> None:
+        now = time.monotonic()
+        fire_now = False
+        reason = ""
+        with self._lock:
+            if self._started_at is None:
+                self._started_at = now
+            fire_now = self._schedule_locked(now)
+            reason = self._reason
+        if fire_now:
+            self._on_timeout(reason)
+
+    def mark_timed_out(self, reason: str = "idle") -> None:
+        with self._lock:
+            if not self._reason:
+                self._reason = reason
+            self._timed_out.set()
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+    def cancel(self) -> None:
+        with self._lock:
+            self._cancelled = True
+            if self._timer is not None:
+                self._timer.cancel()
+                self._timer = None
+
+
 class AgyCliEngine:
     """EngineAdapter invoking the external `agy` CLI with `--output-format stream-json`."""
 
@@ -1024,6 +1150,8 @@ class AgyCliEngine:
         persistent: bool = False,
         session_map_path: str | None = None,
         timeout: float = 120.0,
+        max_turn_timeout: float | None = None,
+        on_activity: Callable[[dict[str, Any]], None] | None = None,
         extra_args: Sequence[str] = (),
         add_dirs: Sequence[str | Path] = (),
         media_dir: str | Path | None = None,
@@ -1046,6 +1174,12 @@ class AgyCliEngine:
             str(session_map_path) if session_map_path is not None else None
         )
         self.timeout: float = float(timeout)
+        self.max_turn_timeout: float | None = (
+            float(max_turn_timeout)
+            if max_turn_timeout is not None and float(max_turn_timeout) > 0.0
+            else None
+        )
+        self._on_activity = on_activity
         self.extra_args: tuple[str, ...] = tuple(extra_args)
         resolved_media_dir: Path | None = None
         if media_dir is not None and str(media_dir).strip():
@@ -1550,6 +1684,36 @@ class AgyCliEngine:
             self._persistent_stderr_thread = stderr_thread
         return new_proc, False, has_persisted, stderr_buf
 
+    def _notify_activity(
+        self,
+        *,
+        episode_id: str,
+        event: str,
+        status: str = "",
+        has_tool: bool = False,
+        has_text: bool = False,
+    ) -> None:
+        if self._on_activity is None:
+            return
+        try:
+            self._on_activity(
+                {
+                    "episode_id": episode_id,
+                    "event": event,
+                    "status": status,
+                    "has_tool": has_tool,
+                    "has_text": has_text,
+                    "ts": round(time.time(), 3),
+                }
+            )
+        except Exception:
+            pass
+
+    def _format_timeout_error(self, reason: str = "idle") -> str:
+        if reason == "max_turn" and self.max_turn_timeout is not None:
+            return f"agy CLI timed out after max turn limit {self.max_turn_timeout:.1f}s"
+        return f"agy CLI timed out after {self.timeout:.1f}s"
+
     def _process_stream_line(
         self,
         raw_line: str,
@@ -1564,12 +1728,19 @@ class AgyCliEngine:
         try:
             event = json.loads(line)
         except json.JSONDecodeError:
+            attempt_state["saw_activity"] = True
             attempt_state["emitted_text"] = True
+            self._notify_activity(
+                episode_id=req.episode_id,
+                event="raw_text",
+                has_text=True,
+            )
             return line, False
 
         if not isinstance(event, dict):
             return None, False
 
+        attempt_state["saw_activity"] = True
         if req.episode_id:
             captured_conv_id = _extract_cli_conversation_id(event)
             if captured_conv_id:
@@ -1577,6 +1748,7 @@ class AgyCliEngine:
 
         live_event = str(event.get("event") or "").lower()
         if live_event in ("init", "user"):
+            self._notify_activity(episode_id=req.episode_id, event=live_event)
             return None, False
         if live_event == "step_update" and isinstance(event.get("step_update"), dict):
             payload = event["step_update"]
@@ -1587,10 +1759,25 @@ class AgyCliEngine:
                 message = payload.get("error") or payload.get("message") or line
                 raise RuntimeError(f"agy CLI reported error: {message}")
             # Intentionally ignore payload.get("tool_info"): CLI handles internal tools itself.
+            has_tool = bool(
+                payload.get("tool_info")
+                or payload.get("tool_call")
+                or payload.get("tool_calls")
+            )
+            if has_tool:
+                attempt_state["tool_activity"] = True
             step_delta = payload.get("text_delta")
             if not isinstance(step_delta, str):
                 step_delta = payload.get("delta")
-            if isinstance(step_delta, str) and step_delta:
+            has_text = isinstance(step_delta, str) and bool(step_delta)
+            self._notify_activity(
+                episode_id=req.episode_id,
+                event="step_update",
+                status=step_status,
+                has_tool=has_tool,
+                has_text=has_text,
+            )
+            if has_text:
                 attempt_state["emitted_text"] = True
                 return step_delta, False
             return None, False
@@ -1602,6 +1789,11 @@ class AgyCliEngine:
             if res_status == "ERROR" or (not res_status and payload.get("error")):
                 message = payload.get("error") or payload.get("message") or line
                 raise RuntimeError(f"agy CLI reported error: {message}")
+            self._notify_activity(
+                episode_id=req.episode_id,
+                event="result",
+                status=res_status,
+            )
             if not attempt_state["emitted_text"]:
                 fallback = payload.get("response")
                 if not isinstance(fallback, str) or not fallback:
@@ -1627,6 +1819,7 @@ class AgyCliEngine:
         if not raw_calls and isinstance(event.get("tool_call"), dict):
             raw_calls = [event["tool_call"]]
         if raw_calls:
+            attempt_state["tool_activity"] = True
             for item in raw_calls:
                 collected_tool_calls.append(
                     _normalize_tool_call(dict(item), len(collected_tool_calls))
@@ -1647,6 +1840,12 @@ class AgyCliEngine:
             if isinstance(fallback, str):
                 delta_text = fallback
 
+        self._notify_activity(
+            episode_id=req.episode_id,
+            event=event_type or "stream_event",
+            has_tool=bool(raw_calls),
+            has_text=bool(delta_text),
+        )
         if delta_text:
             attempt_state["emitted_text"] = True
             return delta_text, is_terminal
@@ -1674,10 +1873,9 @@ class AgyCliEngine:
         usage_holder: dict[str, Any] = {"usage": None}
         collected_tool_calls: list[dict[str, Any]] = []
         reply_parts: list[str] = []
-        timed_out = threading.Event()
 
-        def _on_timeout() -> None:
-            timed_out.set()
+        def _on_timeout(_reason: str) -> None:
+            attempt_state["timed_out"] = True
             try:
                 if proc.poll() is None:
                     proc.terminate()
@@ -1691,18 +1889,25 @@ class AgyCliEngine:
             except Exception:
                 pass
 
-        timer: threading.Timer | None = None
-        if self.timeout > 0:
-            timer = threading.Timer(self.timeout, _on_timeout)
-            timer.daemon = True
-            timer.start()
+        watchdog = _ActivityWatchdog(
+            self.timeout,
+            _on_timeout,
+            max_timeout=self.max_turn_timeout,
+        )
+        watchdog.start()
 
         try:
             assert proc.stdout is not None
             try:
                 for raw_line in proc.stdout:
-                    if timed_out.is_set():
-                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+                    if watchdog.timed_out:
+                        attempt_state["timed_out"] = True
+                        raise RuntimeError(self._format_timeout_error(watchdog.reason))
+                    if raw_line.strip():
+                        watchdog.touch()
+                        if watchdog.timed_out:
+                            attempt_state["timed_out"] = True
+                            raise RuntimeError(self._format_timeout_error(watchdog.reason))
                     delta_text, _ = self._process_stream_line(
                         raw_line,
                         req,
@@ -1714,21 +1919,25 @@ class AgyCliEngine:
                         reply_parts.append(delta_text)
                         yield TurnChunk(delta=delta_text)
             except (ValueError, OSError, RuntimeError):
-                if timed_out.is_set():
-                    raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                if watchdog.timed_out:
+                    attempt_state["timed_out"] = True
+                    raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                 raise
 
-            if timed_out.is_set():
-                raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+            if watchdog.timed_out:
+                attempt_state["timed_out"] = True
+                raise RuntimeError(self._format_timeout_error(watchdog.reason))
 
             try:
                 returncode = proc.wait(timeout=self.timeout if self.timeout > 0 else None)
             except subprocess.TimeoutExpired:
-                timed_out.set()
-                raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                watchdog.mark_timed_out("idle")
+                attempt_state["timed_out"] = True
+                raise RuntimeError(self._format_timeout_error("idle")) from None
 
-            if timed_out.is_set():
-                raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+            if watchdog.timed_out:
+                attempt_state["timed_out"] = True
+                raise RuntimeError(self._format_timeout_error(watchdog.reason))
 
             if (
                 stderr_thread is not None
@@ -1741,8 +1950,9 @@ class AgyCliEngine:
                     pass
             stderr_text = "".join(stderr_buf).strip()
 
-            if timed_out.is_set():
-                raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+            if watchdog.timed_out:
+                attempt_state["timed_out"] = True
+                raise RuntimeError(self._format_timeout_error(watchdog.reason))
 
             if returncode != 0:
                 raise RuntimeError(
@@ -1760,8 +1970,7 @@ class AgyCliEngine:
                 done=True,
             )
         finally:
-            if timer is not None:
-                timer.cancel()
+            watchdog.cancel()
             self._terminate_process(proc, stderr_thread=stderr_thread)
 
     def _stream_persistent_attempt(
@@ -1802,18 +2011,18 @@ class AgyCliEngine:
             usage_holder: dict[str, Any] = {"usage": None}
             collected_tool_calls: list[dict[str, Any]] = []
             reply_parts: list[str] = []
-            timed_out = threading.Event()
             turn_completed = False
 
-            def _on_timeout() -> None:
-                timed_out.set()
+            def _on_timeout(_reason: str) -> None:
+                attempt_state["timed_out"] = True
                 self._reset_persistent_process(proc, wait_timeout=0.5, close_streams=False)
 
-            timer: threading.Timer | None = None
-            if self.timeout > 0:
-                timer = threading.Timer(self.timeout, _on_timeout)
-                timer.daemon = True
-                timer.start()
+            watchdog = _ActivityWatchdog(
+                self.timeout,
+                _on_timeout,
+                max_timeout=self.max_turn_timeout,
+            )
+            watchdog.start()
 
             try:
                 if proc.stdin is None or proc.stdout is None:
@@ -1825,21 +2034,24 @@ class AgyCliEngine:
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError, ValueError) as exc:
                     stderr_text = self._reset_persistent_process(proc)
-                    if timed_out.is_set():
-                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    if watchdog.timed_out:
+                        attempt_state["timed_out"] = True
+                        raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                     detail = stderr_text or str(exc)
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
                 except RuntimeError:
-                    if timed_out.is_set():
-                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    if watchdog.timed_out:
+                        attempt_state["timed_out"] = True
+                        raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                     raise
 
                 try:
                     while True:
                         raw_line = proc.stdout.readline()
-                        if timed_out.is_set():
-                            raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+                        if watchdog.timed_out:
+                            attempt_state["timed_out"] = True
+                            raise RuntimeError(self._format_timeout_error(watchdog.reason))
                         if raw_line == "":
                             if proc.poll() is None:
                                 try:
@@ -1848,8 +2060,9 @@ class AgyCliEngine:
                                     pass
                             returncode = proc.poll()
                             stderr_text = self._reset_persistent_process(proc)
-                            if timed_out.is_set():
-                                raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+                            if watchdog.timed_out:
+                                attempt_state["timed_out"] = True
+                                raise RuntimeError(self._format_timeout_error(watchdog.reason))
                             detail = stderr_text or "".join(stderr_buf).strip()
                             if returncode is not None and returncode != 0:
                                 if not detail or _is_transient_cli_error(detail):
@@ -1862,6 +2075,12 @@ class AgyCliEngine:
                                 f"agy CLI persistent stream closed unexpectedly (EOF): "
                                 f"{detail or 'no stderr output'}"
                             )
+
+                        if raw_line.strip():
+                            watchdog.touch()
+                            if watchdog.timed_out:
+                                attempt_state["timed_out"] = True
+                                raise RuntimeError(self._format_timeout_error(watchdog.reason))
 
                         delta_text, is_terminal = self._process_stream_line(
                             raw_line,
@@ -1876,19 +2095,22 @@ class AgyCliEngine:
                         if is_terminal:
                             break
                 except (ValueError, OSError) as exc:
-                    if timed_out.is_set():
-                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    if watchdog.timed_out:
+                        attempt_state["timed_out"] = True
+                        raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                     stderr_text = self._reset_persistent_process(proc)
                     detail = stderr_text or str(exc)
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
                 except RuntimeError:
-                    if timed_out.is_set():
-                        raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s") from None
+                    if watchdog.timed_out:
+                        attempt_state["timed_out"] = True
+                        raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                     raise
 
-                if timed_out.is_set():
-                    raise RuntimeError(f"agy CLI timed out after {self.timeout:.1f}s")
+                if watchdog.timed_out:
+                    attempt_state["timed_out"] = True
+                    raise RuntimeError(self._format_timeout_error(watchdog.reason))
 
                 turn_completed = True
                 with self._proc_lock:
@@ -1906,12 +2128,11 @@ class AgyCliEngine:
                     done=True,
                 )
             finally:
-                if timer is not None:
-                    timer.cancel()
+                watchdog.cancel()
                 if not turn_completed:
                     self._reset_persistent_process(
                         proc,
-                        wait_timeout=0.5 if timed_out.is_set() else 2.0,
+                        wait_timeout=0.5 if watchdog.timed_out else 2.0,
                     )
 
     def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
@@ -1929,6 +2150,9 @@ class AgyCliEngine:
                 "emitted_text": False,
                 "reused_persistent": False,
                 "broken_pipe": False,
+                "timed_out": False,
+                "saw_activity": False,
+                "tool_activity": False,
             }
             try:
                 if use_persistent:
@@ -1937,7 +2161,11 @@ class AgyCliEngine:
                     yield from self._stream_single_attempt(resolved_binary, req, attempt_state)
                 return
             except RuntimeError as exc:
-                if attempt_state["emitted_text"]:
+                if (
+                    attempt_state["emitted_text"]
+                    or attempt_state["timed_out"]
+                    or attempt_state["tool_activity"]
+                ):
                     raise
                 err_msg = str(exc)
                 if (

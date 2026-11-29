@@ -27,6 +27,9 @@ logger = logging.getLogger(__name__)
 
 _LOOPBACK_HOSTS: frozenset[str] = frozenset({"127.0.0.1", "localhost", "::1"})
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+_KEEPALIVE_EVENT_TYPES: frozenset[str] = frozenset(
+    {"keepalive", "heartbeat", "ping", "ack", "progress", "status"}
+)
 _ROUTE_MODE_ALIASES: dict[str, str] = {
     "auto": "auto",
     "hybrid": "auto",
@@ -124,6 +127,8 @@ class HybridRouterEngine:
         connect_timeout_sec: float = 3.0,
         primary_role: str | None = None,
         on_route: Callable[[dict[str, Any]], None] | None = None,
+        on_keepalive: Callable[[dict[str, Any]], None] | None = None,
+        fallback_after_activity: bool = False,
         route_mode: str = "auto",
         name: str = "hybrid",
     ) -> None:
@@ -147,6 +152,8 @@ class HybridRouterEngine:
         self.connect_timeout_sec: float = connect_timeout
         self.primary_role: str | None = primary_role.strip() if isinstance(primary_role, str) and primary_role.strip() else None
         self._on_route = on_route
+        self._on_keepalive = on_keepalive
+        self.fallback_after_activity: bool = bool(fallback_after_activity)
         self._route_lock = threading.Lock()
         self._route_mode: str = normalized_route_mode
         self._last_route: dict[str, Any] | None = None
@@ -203,6 +210,7 @@ class HybridRouterEngine:
         fallback_reason: str = "",
         route_mode: str | None = None,
         elapsed_ms: int | float | None = None,
+        keepalive_count: int = 0,
     ) -> None:
         with self._route_lock:
             effective_route_mode = route_mode if route_mode is not None else self._route_mode
@@ -216,6 +224,8 @@ class HybridRouterEngine:
                 "elapsed_ms": elapsed,
                 "ts": round(time.time(), 3),
             }
+            if keepalive_count > 0:
+                info["keepalive_count"] = int(keepalive_count)
             self._last_route = info
 
         if target == "remote":
@@ -400,9 +410,66 @@ class HybridRouterEngine:
         return chunks
 
     @staticmethod
+    def _extract_keepalive_event(event_data: Mapping[str, Any]) -> dict[str, Any] | None:
+        """Recognize SSE keepalive / heartbeat / progress / ack frames without leaking them into delta."""
+        if event_data.get("error"):
+            return None
+        if event_data.get("done") is True or event_data.get("tool_calls"):
+            return None
+        raw_delta = event_data.get("delta")
+        if isinstance(raw_delta, str) and raw_delta:
+            return None
+        raw_type = str(event_data.get("type") or event_data.get("event") or "").strip().lower()
+        is_keepalive = (
+            event_data.get("keepalive") is True
+            or event_data.get("heartbeat") is True
+            or raw_type in _KEEPALIVE_EVENT_TYPES
+        )
+        if not is_keepalive:
+            return None
+        detail = str(
+            event_data.get("message")
+            or event_data.get("status")
+            or event_data.get("detail")
+            or event_data.get("stage")
+            or ""
+        ).strip()
+        return {
+            "kind": raw_type or "keepalive",
+            "detail": detail,
+        }
+
+    def _notify_keepalive(
+        self,
+        *,
+        worker_id: str,
+        episode_id: str,
+        kind: str,
+        detail: str,
+        count: int,
+    ) -> None:
+        if self._on_keepalive is None:
+            return
+        try:
+            self._on_keepalive(
+                {
+                    "worker_id": worker_id,
+                    "episode_id": episode_id,
+                    "kind": kind,
+                    "detail": detail,
+                    "count": count,
+                    "ts": round(time.time(), 3),
+                }
+            )
+        except Exception:
+            pass
+
+    @staticmethod
     def _parse_sse_event_chunk(event_data: Mapping[str, Any]) -> TurnChunk | None:
         if event_data.get("error"):
             raise RuntimeError(f"remote worker stream error: {event_data.get('error')}")
+        if HybridRouterEngine._extract_keepalive_event(event_data) is not None:
+            return None
 
         usage = event_data.get("usage") if isinstance(event_data.get("usage"), dict) else None
         tool_calls = _normalize_tool_calls(event_data.get("tool_calls"))
@@ -429,12 +496,19 @@ class HybridRouterEngine:
             return None
         return TurnChunk(delta=delta_str, tool_calls=tool_calls, usage=usage, done=done_flag)
 
-    def _stream_from_worker(self, worker: WorkerRecord, req: TurnRequest) -> Iterator[TurnChunk]:
+    def _stream_from_worker(
+        self,
+        worker: WorkerRecord,
+        req: TurnRequest,
+        *,
+        stream_state: dict[str, Any] | None = None,
+    ) -> Iterator[TurnChunk]:
         payload = self._serialize_turn_request(
             req,
             self.model,
             reasoning_effort=self.reasoning_effort,
         )
+        state = stream_state if stream_state is not None else {"accepted": False, "keepalive_count": 0}
         with self._open_worker_request(worker, payload, accept_sse=True) as resp:
             content_type = (resp.headers.get("Content-Type") or "").lower()
             if "text/event-stream" not in content_type:
@@ -452,7 +526,18 @@ class HybridRouterEngine:
             saw_meaningful = False
             for raw_line in resp:
                 line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":"):
+                if not line:
+                    continue
+                if line.startswith(":"):
+                    state["accepted"] = True
+                    state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
+                    self._notify_keepalive(
+                        worker_id=worker.worker_id,
+                        episode_id=req.episode_id,
+                        kind="comment",
+                        detail=line[1:].strip(),
+                        count=int(state["keepalive_count"]),
+                    )
                     continue
                 if not line.startswith("data:"):
                     continue
@@ -467,6 +552,18 @@ class HybridRouterEngine:
                 parsed = json.loads(data_str)
                 if not isinstance(parsed, Mapping):
                     raise ValueError("remote SSE event payload must be a JSON object")
+                keepalive_info = self._extract_keepalive_event(parsed)
+                if keepalive_info is not None:
+                    state["accepted"] = True
+                    state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
+                    self._notify_keepalive(
+                        worker_id=worker.worker_id,
+                        episode_id=req.episode_id,
+                        kind=str(keepalive_info["kind"]),
+                        detail=str(keepalive_info["detail"]),
+                        count=int(state["keepalive_count"]),
+                    )
+                    continue
                 chunk = self._parse_sse_event_chunk(parsed)
                 if chunk is None:
                     continue
@@ -516,8 +613,9 @@ class HybridRouterEngine:
             return
 
         emitted_first_chunk = False
+        stream_state: dict[str, Any] = {"accepted": False, "keepalive_count": 0}
         try:
-            for chunk in self._stream_from_worker(worker, req):
+            for chunk in self._stream_from_worker(worker, req, stream_state=stream_state):
                 if not emitted_first_chunk:
                     emitted_first_chunk = True
                     self._record_route(
@@ -526,6 +624,7 @@ class HybridRouterEngine:
                         worker_id=worker.worker_id,
                         route_mode=policy,
                         elapsed_ms=_elapsed_ms(started),
+                        keepalive_count=int(stream_state.get("keepalive_count", 0)),
                     )
                 yield chunk
             if emitted_first_chunk:
@@ -534,6 +633,19 @@ class HybridRouterEngine:
         except Exception as exc:
             if emitted_first_chunk:
                 raise
+            if stream_state.get("accepted") and not self.fallback_after_activity:
+                self._record_route(
+                    mode="stream_turn",
+                    target="local_error" if policy == "local" else "remote_error",
+                    worker_id=worker.worker_id,
+                    fallback_reason=str(exc),
+                    route_mode=policy,
+                    elapsed_ms=_elapsed_ms(started),
+                    keepalive_count=int(stream_state.get("keepalive_count", 0)),
+                )
+                raise RuntimeError(
+                    f"remote brain worker '{worker.worker_id}' failed after accepting turn: {exc}"
+                ) from exc
             if policy == "local":
                 self._record_route(
                     mode="stream_turn",
