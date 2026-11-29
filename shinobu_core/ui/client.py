@@ -12,7 +12,7 @@ Design constraints:
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import http.client
 import json
 from pathlib import Path
@@ -118,10 +118,9 @@ def _coerce_timestamp(raw_ts: Any) -> float | None:
         except ValueError:
             pass
         try:
-            iso = cleaned[:-1] + "+00:00" if cleaned.endswith("Z") else cleaned
-            dt = datetime.fromisoformat(iso)
+            dt = datetime.fromisoformat(cleaned)
             if dt.tzinfo is None:
-                dt = dt.replace(tzinfo=timezone.utc)
+                dt = dt.replace(tzinfo=UTC)
             return dt.timestamp()
         except ValueError:
             return None

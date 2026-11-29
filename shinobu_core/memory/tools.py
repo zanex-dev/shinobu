@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 import json
 from typing import Callable
 
@@ -15,9 +15,8 @@ def _validate_iso_timestamp(raw: str) -> str:
     cleaned = str(raw or "").strip()
     if not cleaned:
         raise ValueError("trigger_at must be a non-empty ISO-8601 timestamp")
-    normalized = cleaned[:-1] + "+00:00" if cleaned.endswith(("Z", "z")) else cleaned
     try:
-        datetime.fromisoformat(normalized)
+        datetime.fromisoformat(cleaned)
     except ValueError as exc:
         raise ValueError(f"trigger_at must be a valid ISO-8601 timestamp: {cleaned!r}") from exc
     return cleaned
@@ -90,7 +89,7 @@ def build_memory_tools(
             if delay_val <= 0:
                 raise ValueError("delay_minutes must be > 0")
             resolved_trigger = (
-                (datetime.now(timezone.utc) + timedelta(minutes=delay_val))
+                (datetime.now(UTC) + timedelta(minutes=delay_val))
                 .replace(microsecond=0)
                 .isoformat()
                 .replace("+00:00", "Z")

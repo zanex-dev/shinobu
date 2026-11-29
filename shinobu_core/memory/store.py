@@ -8,7 +8,7 @@ import json
 import re
 import sqlite3
 import threading
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -108,7 +108,7 @@ CREATE INDEX IF NOT EXISTS idx_episodes_status_closed ON episodes(status, closed
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="microseconds")
+    return datetime.now(UTC).isoformat(timespec="microseconds")
 
 
 def _escape_like(term: str) -> str:
@@ -116,11 +116,8 @@ def _escape_like(term: str) -> str:
 
 
 def _parse_iso_dt(value: str) -> datetime | None:
-    text = value.strip()
-    if text.endswith(("Z", "z")):
-        text = text[:-1] + "+00:00"
     try:
-        return datetime.fromisoformat(text)
+        return datetime.fromisoformat(value.strip())
     except ValueError:
         return None
 

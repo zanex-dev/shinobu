@@ -1266,11 +1266,11 @@ class TestEdgePresenceSensorAndEvaluator(unittest.TestCase):
                 self.assertIsNone(_presence.get_system_idle_seconds())
 
     def test_local_presence_tracker_streak_away_reset_and_privacy_schema(self) -> None:
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
         from shinobu_core.cloud.presence import LocalPresenceTracker
 
         # 2026-06-01 06:00:00 UTC == 14:00:00 UTC+8
-        base_ts = datetime(2026, 6, 1, 6, 0, 0, tzinfo=timezone.utc).timestamp()
+        base_ts = datetime(2026, 6, 1, 6, 0, 0, tzinfo=UTC).timestamp()
         now = [base_ts]
         idle = [10.0]
 
@@ -1477,7 +1477,7 @@ class TestEdgePresenceSensorAndEvaluator(unittest.TestCase):
         self.assertEqual(evaluator(), [])
 
     def test_edge_client_heartbeat_merges_presence_and_cloud_evaluator_consumes_it(self) -> None:
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
         from shinobu_core.cloud.presence import LocalPresenceTracker, PresenceEvaluator
         from shinobu_core.protocol.events import EventKind
 
@@ -1485,7 +1485,7 @@ class TestEdgePresenceSensorAndEvaluator(unittest.TestCase):
         cloud_url = cloud.start()
         try:
             # 2026-06-01 18:00:00 UTC == 02:00:00 UTC+8 (late night)
-            base_ts = datetime(2026, 6, 1, 18, 0, 0, tzinfo=timezone.utc).timestamp()
+            base_ts = datetime(2026, 6, 1, 18, 0, 0, tzinfo=UTC).timestamp()
             tracker = LocalPresenceTracker(
                 away_threshold_sec=300.0,
                 idle_fn=lambda: 8.0,

@@ -1672,9 +1672,9 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
         )
 
         # /remind command behavior: list, <N>m, <N>h, HH:MM (same day & next day), ISO, invalid & disabled
-        from datetime import datetime, timezone
+        from datetime import UTC, datetime
 
-        fixed_ts = datetime(2026, 11, 25, 6, 0, 0, tzinfo=timezone.utc).timestamp()  # 14:00 +08:00
+        fixed_ts = datetime(2026, 11, 25, 6, 0, 0, tzinfo=UTC).timestamp()  # 14:00 +08:00
         created_reminders: list[dict[str, object]] = []
 
         def _fake_on_remind(trigger_iso: str | None, label: str | None):
@@ -2022,7 +2022,7 @@ class TestTelegramProactiveRelay(unittest.TestCase):
         self.assertEqual(len(self.server.requests), 1)
 
     def test_format_remind_local_time_naive_and_aware_iso_consistency(self) -> None:
-        from datetime import datetime, timedelta, timezone
+        from datetime import UTC, datetime, timedelta, timezone
 
         local_sample = datetime(2026, 11, 29, 9, 30, 0).astimezone()
         local_offset_hours = (local_sample.utcoffset() or timedelta(0)).total_seconds() / 3600.0
@@ -2051,7 +2051,7 @@ class TestTelegramProactiveRelay(unittest.TestCase):
         )
 
         # Verify _format_remind_list renders naive local ISO without +offset drift
-        utc_equiv = local_sample.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        utc_equiv = local_sample.astimezone(UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
         rendered = bridge_host_local._format_remind_list(
             {
                 "ok": True,

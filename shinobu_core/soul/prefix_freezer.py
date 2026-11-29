@@ -10,7 +10,7 @@ edits on disk never mutate the active prompt prefix and break Prefix KV Cache.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hashlib
 import hmac
 from pathlib import Path
@@ -64,7 +64,7 @@ def assemble_l0_prefix(bundle: SoulBundle) -> str:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat().replace("+00:00", "Z")
 
 
 def freeze_prefix(episode_id: str, bundle: SoulBundle) -> FrozenPrefix:

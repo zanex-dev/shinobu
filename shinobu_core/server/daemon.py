@@ -16,7 +16,7 @@ from __future__ import annotations
 import base64
 import binascii
 import dataclasses
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import hmac
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -118,7 +118,7 @@ _AVATAR_MIME_TYPES: dict[str, str] = {
 
 def _utc_now_iso() -> str:
     return (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
@@ -1407,7 +1407,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             for p in md_files:
                 st = p.stat()
                 mtime_iso = (
-                    datetime.fromtimestamp(st.st_mtime, tz=timezone.utc)
+                    datetime.fromtimestamp(st.st_mtime, tz=UTC)
                     .isoformat(timespec="seconds")
                     .replace("+00:00", "Z")
                 )
@@ -2452,7 +2452,7 @@ class DaemonServer:
             path.parent.mkdir(parents=True, exist_ok=True)
             payload = {
                 "reasoning_effort": effort,
-                "updated_at": datetime.now(timezone.utc).isoformat(),
+                "updated_at": datetime.now(UTC).isoformat(),
             }
             tmp_path = path.with_suffix(".json.tmp")
             tmp_path.write_text(

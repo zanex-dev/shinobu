@@ -2,7 +2,7 @@
 """
 Command-line interface for Shinobu (`init`, `chat`, `sleep`, `serve`, `ui`, `pet`, `compat`, `mcp`, `mcp-serve`, `telegram`, `node`, `status`, `doctor`).
 
-Pure standard library (Python >= 3.10). Supports environment overrides:
+Pure standard library (Python >= 3.15). Supports environment overrides:
   - `SHINOBU_HOME`            : runtime data directory (default `~/.shinobu`)
   - `SHINOBU_ENGINE`          : default engine adapter name (default `mock`)
   - `SHINOBU_CLOUD_ENGINE`    : fallback cloud engine for `hybrid` (default `openai_compat`)

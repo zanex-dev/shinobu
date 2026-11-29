@@ -2,7 +2,7 @@
 """
 File-backed soul stack loader for Shinobu (`SOUL.md`, `STYLE.md`, `USER.md`, `MEMORY.md`).
 
-Pure standard library (Python >= 3.10). Initializes neutral white-hat placeholder
+Pure standard library (Python >= 3.15). Initializes neutral white-hat placeholder
 templates on first run without overwriting existing files, and normalizes line
 endings and trailing blank lines on read for stable L0 prefix hashing.
 """

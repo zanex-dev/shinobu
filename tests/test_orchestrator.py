@@ -1168,7 +1168,7 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
         self.assertEqual(resets[-1]["reason"], "episode_switch")
 
     def test_inactivity_30min_zero_token_archive_and_restart_db_fallback(self) -> None:
-        from datetime import datetime, timedelta, timezone
+        from datetime import UTC, datetime, timedelta
         from shinobu_core.runtime.classifier import ClassificationResult
         from shinobu_core.runtime.orchestrator import Orchestrator
 
@@ -1243,7 +1243,7 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
 
         # Cross-restart SQLite created_at UTC fallback (new Orchestrator without mono state)
         stale_ts = (
-            (datetime.now(timezone.utc) - timedelta(minutes=35))
+            (datetime.now(UTC) - timedelta(minutes=35))
             .isoformat(timespec="milliseconds")
             .replace("+00:00", "Z")
         )

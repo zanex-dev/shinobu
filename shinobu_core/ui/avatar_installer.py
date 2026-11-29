@@ -15,7 +15,7 @@ import hashlib
 import json
 import re
 import shutil
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -249,7 +249,7 @@ def apply_avatar_pack(
         manifest_payload: dict[str, Any] = {
             "schema_version": 1,
             "name": safe_name,
-            "updated_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+            "updated_at": datetime.now(UTC).isoformat(timespec="seconds"),
             "states": sorted_states,
         }
         _, manifest_backup = _write_json_non_destructive(

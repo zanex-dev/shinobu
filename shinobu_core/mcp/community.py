@@ -2,7 +2,7 @@
 """
 Curated zero-API-key community MCP presets and Antigravity (`agy`) MCP bridge.
 
-Pure standard library (Python >= 3.10). Provides:
+Pure standard library (Python >= 3.15). Provides:
   - `COMMUNITY_MCP_PRESETS`: 4 official zero-API-key stdio MCP presets.
   - `list_community_presets(home=None)`: inspect available presets & install status.
   - `install_mcp_preset(home, preset_name, *, overwrite=False)`: non-destructive

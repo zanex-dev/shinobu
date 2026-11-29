@@ -9,7 +9,7 @@ transitions, idle-time tracking, and canonical `Event` emission.
 
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import threading
 import time
 from typing import Any, Callable, Tuple
@@ -39,7 +39,7 @@ _ACTIVE_STATES: frozenset[str] = frozenset(("thinking", "speaking"))
 
 def _utc_now_iso() -> str:
     return (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )

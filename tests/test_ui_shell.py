@@ -14,10 +14,7 @@ import sys
 import tempfile
 import threading
 import time
-try:
-    import tomllib
-except ModuleNotFoundError:  # Python 3.10 stdlib fallback
-    tomllib = None  # type: ignore[assignment]
+import tomllib
 from typing import Any, Iterator
 import unittest
 from unittest import mock
@@ -748,15 +745,11 @@ class TestLazyPySide6AndPackaging(unittest.TestCase):
     def test_pyproject_optional_desktop_extra_keeps_core_zero_dep(self) -> None:
         pyproject_path = Path(__file__).resolve().parents[1] / "pyproject.toml"
         raw = pyproject_path.read_text(encoding="utf-8")
-        if tomllib is not None:
-            data = tomllib.loads(raw)
-            project = data["project"]
-            self.assertEqual(project["dependencies"], [])
-            desktop_deps = project["optional-dependencies"]["desktop"]
-            self.assertTrue(any(dep.startswith("PySide6") for dep in desktop_deps))
-        else:
-            self.assertIn("dependencies = []", raw)
-            self.assertIn('desktop = ["PySide6>=', raw)
+        data = tomllib.loads(raw)
+        project = data["project"]
+        self.assertEqual(project["dependencies"], [])
+        desktop_deps = project["optional-dependencies"]["desktop"]
+        self.assertTrue(any(dep.startswith("PySide6") for dep in desktop_deps))
 
 
 class TestPetCloudSyncAndControls(unittest.TestCase):

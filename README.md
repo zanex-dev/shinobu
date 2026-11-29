@@ -11,7 +11,7 @@
 <p align="center">
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.4.0-be123c" alt="Version v1.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/network-127.0.0.1%20%2F%20Tailscale-059669" alt="Loopback and Tailscale" />
   <img src="https://img.shields.io/badge/telegram-4--Lock%20Isolated-0284c7" alt="Telegram 4-Lock Isolated" />
 </p>
@@ -26,7 +26,7 @@
 
 `shinobu-core` is built from day one with strict physical and protocol boundaries so you can inspect the entire runtime in seconds:
 
-1. **Zero Third-Party Core Dependencies (`dependencies = []`)**: The core runtime, daemon, Web Memory Console, memory/reminder SQLite store, hybrid router, edge node, and Telegram bridge run 100% on the Python `>= 3.10` standard library — zero external `pip` supply-chain risk. Only the optional desktop floating pet requires `pip install -e ".[desktop]"` (`PySide6>=6.6`).
+1. **Zero Third-Party Core Dependencies (`dependencies = []`)**: The core runtime, daemon, Web Memory Console, memory/reminder SQLite store, hybrid router, edge node, and Telegram bridge run 100% on the Python `>= 3.15` standard library — zero external `pip` supply-chain risk. Only the optional desktop floating pet requires `pip install -e ".[desktop]"` (`PySide6>=6.6`).
 2. **Loopback-First Daemon & Hardened Edge Node**:
    - The HTTP/MCP daemon binds to `127.0.0.1` by default (never exposing open ports to the public internet).
    - `EdgeNodeServer` (`shinobu node`) **hard-rejects `0.0.0.0` and any public IP**, restricts execution to `--allowed-root`, and strictly forbids `shell=True`.

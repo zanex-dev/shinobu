@@ -2,7 +2,7 @@
 """
 Microkernel plugin registry & fault-isolated hook bus for Shinobu.
 
-Pure standard library (Python >= 3.10). Discovers optional extensions via
+Pure standard library (Python >= 3.15). Discovers optional extensions via
 `importlib.metadata.entry_points` under the `shinobu.plugins` group unless
 disabled with `SHINOBU_DISABLE_PLUGINS=1|true` or selectively excluded via
 `SHINOBU_DISABLED_PLUGINS`.

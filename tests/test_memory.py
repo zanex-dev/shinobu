@@ -413,7 +413,7 @@ class TestMemoryCompaction(unittest.TestCase):
         self.assertFalse((self.home / "_versions").exists())
 
     def test_timemap_is_due_mixed_naive_and_aware_timestamps(self) -> None:
-        from datetime import datetime, timedelta, timezone
+        from datetime import UTC, datetime, timedelta, timezone
         from shinobu_core.memory.store import _is_due
 
         local_tz = datetime.now().astimezone().tzinfo
@@ -421,7 +421,7 @@ class TestMemoryCompaction(unittest.TestCase):
 
         # Local 10:05 vs naive local 10:00 (already due by 5 minutes)
         local_now = datetime(2026, 11, 29, 10, 5, 0, tzinfo=local_tz)
-        now_utc = local_now.astimezone(timezone.utc).isoformat()
+        now_utc = local_now.astimezone(UTC).isoformat()
         now_minus5 = local_now.astimezone(timezone(timedelta(hours=-5))).isoformat()
 
         self.assertTrue(_is_due("2026-11-29T10:00:00", now_utc))
@@ -431,7 +431,7 @@ class TestMemoryCompaction(unittest.TestCase):
 
         # Reverse direction: aware trigger_at vs naive local now_iso
         trigger_local_1000 = datetime(2026, 11, 29, 10, 0, 0, tzinfo=local_tz)
-        trigger_utc_z = trigger_local_1000.astimezone(timezone.utc).isoformat().replace("+00:00", "Z")
+        trigger_utc_z = trigger_local_1000.astimezone(UTC).isoformat().replace("+00:00", "Z")
         self.assertTrue(_is_due(trigger_utc_z, "2026-11-29T10:05:00"))
         self.assertFalse(_is_due(trigger_utc_z, "2026-11-29T09:55:00"))
 

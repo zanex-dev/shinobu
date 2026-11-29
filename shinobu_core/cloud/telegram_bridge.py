@@ -22,7 +22,7 @@ from __future__ import annotations
 
 import base64
 from collections.abc import Mapping
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import inspect
 import json
 import logging
@@ -810,7 +810,7 @@ class TelegramBotBridge:
         if not token:
             return None
 
-        now_utc = datetime.fromtimestamp(float(self._clock()), tz=timezone.utc)
+        now_utc = datetime.fromtimestamp(float(self._clock()), tz=UTC)
         now_local = now_utc.astimezone(self._tz)
 
         m_min = re.fullmatch(r"(\d+)[mM]", token)
@@ -849,23 +849,20 @@ class TelegramBotBridge:
             )
             if candidate_local <= now_local:
                 candidate_local = candidate_local + timedelta(days=1)
-            target_utc = candidate_local.astimezone(timezone.utc).replace(microsecond=0)
+            target_utc = candidate_local.astimezone(UTC).replace(microsecond=0)
             return (
                 target_utc.isoformat().replace("+00:00", "Z"),
                 candidate_local,
             )
 
         if "-" in token and ("T" in token or "t" in token):
-            normalized = (
-                token[:-1] + "+00:00" if token.endswith(("Z", "z")) else token
-            )
             try:
-                dt = datetime.fromisoformat(normalized)
+                dt = datetime.fromisoformat(token)
             except ValueError:
                 return None
             if dt.tzinfo is None:
                 dt = dt.replace(tzinfo=self._tz)
-            target_utc = dt.astimezone(timezone.utc).replace(microsecond=0)
+            target_utc = dt.astimezone(UTC).replace(microsecond=0)
             return (
                 target_utc.isoformat().replace("+00:00", "Z"),
                 target_utc.astimezone(self._tz),
@@ -877,9 +874,8 @@ class TelegramBotBridge:
         raw = str(trigger_at or "").strip()
         if not raw:
             return "未知时间"
-        normalized = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
         try:
-            dt = datetime.fromisoformat(normalized)
+            dt = datetime.fromisoformat(raw)
         except ValueError:
             return raw
         if dt.tzinfo is None:

@@ -11,7 +11,7 @@
 <p align="center">
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.4.0-be123c" alt="Version v1.4.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
-  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.10%2B%20(0%20deps)-3776AB.svg" alt="Python 3.10+ (0 deps)" /></a>
+  <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>
   <img src="https://img.shields.io/badge/network-127.0.0.1%20%2F%20Tailscale-059669" alt="Loopback and Tailscale" />
   <img src="https://img.shields.io/badge/telegram-4--Lock%20Isolated-0284c7" alt="Telegram 四重隔离锁" />
 </p>
@@ -26,7 +26,7 @@
 
 `shinobu-core` 从第一行代码起即贯彻物理隔离与可审计边界，任何人都能在 3 秒内完成源码体检：
 
-1. **核心零第三方依赖（`dependencies = []`）**：守护进程、Web 记忆本、SQLite 记忆与提醒库、混动路由、边端节点与 Telegram 桥接 100% 基于 Python `>= 3.10` 标准库构建，零外部 `pip` 供应链风险；仅可选悬浮桌宠需要安装 `.[desktop]`（`PySide6>=6.6`）。
+1. **核心零第三方依赖（`dependencies = []`）**：守护进程、Web 记忆本、SQLite 记忆与提醒库、混动路由、边端节点与 Telegram 桥接 100% 基于 Python `>= 3.15` 标准库构建，零外部 `pip` 供应链风险；仅可选悬浮桌宠需要安装 `.[desktop]`（`PySide6>=6.6`）。
 2. **`127.0.0.1` 回环守护与边端硬护栏**：
    - 本地与云端守护默认仅绑定 `127.0.0.1` 回环地址，绝不对公网裸露端口；
    - `EdgeNodeServer`（`shinobu node`）**硬拒绝 `0.0.0.0` 与任何公网 IP**，所有执行严格限定在 `--allowed-root` 白名单目录内，并彻底禁用 `shell=True`。

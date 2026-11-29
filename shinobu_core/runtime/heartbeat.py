@@ -11,7 +11,7 @@ and publishes resulting `Event` objects without making any LLM API calls.
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 import logging
 import threading
 from typing import Any, Callable, Iterable
@@ -28,7 +28,7 @@ PublishCallable = Callable[[Event], Any]
 
 def _utc_now_iso() -> str:
     return (
-        datetime.now(timezone.utc)
+        datetime.now(UTC)
         .isoformat(timespec="milliseconds")
         .replace("+00:00", "Z")
     )
@@ -292,15 +292,12 @@ class HeartbeatLoop:
         return events
 
     def _parse_local_datetime(self, now_str: str) -> datetime:
-        iso_text = now_str.strip()
-        if iso_text.endswith("Z"):
-            iso_text = iso_text[:-1] + "+00:00"
         try:
-            dt = datetime.fromisoformat(iso_text)
+            dt = datetime.fromisoformat(now_str.strip())
         except ValueError:
-            dt = datetime.now(timezone.utc)
+            dt = datetime.now(UTC)
         if dt.tzinfo is None:
-            dt = dt.replace(tzinfo=timezone.utc)
+            dt = dt.replace(tzinfo=UTC)
         return dt.astimezone(self._tz)
 
     def _build_daily_briefing(self, date_key: str) -> str | None:

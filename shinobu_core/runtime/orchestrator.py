@@ -10,7 +10,7 @@ preserving per-episode L0 prefix immutability (Prefix KV Cache safety).
 from __future__ import annotations
 
 import dataclasses
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 import inspect
 import json
 import logging
@@ -42,16 +42,13 @@ logger = logging.getLogger(__name__)
 def _parse_utc_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
         return None
-    raw = value.strip()
-    if raw.endswith("Z"):
-        raw = raw[:-1] + "+00:00"
     try:
-        dt = datetime.fromisoformat(raw)
+        dt = datetime.fromisoformat(value.strip())
     except ValueError:
         return None
     if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    return dt.astimezone(timezone.utc)
+        dt = dt.replace(tzinfo=UTC)
+    return dt.astimezone(UTC)
 
 
 def _classification_to_dict(result: Any) -> dict[str, Any] | None:
@@ -74,11 +71,11 @@ def _classification_to_dict(result: Any) -> dict[str, Any] | None:
 
 
 def _utc_now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+    return datetime.now(UTC).isoformat(timespec="milliseconds").replace("+00:00", "Z")
 
 
 def _generate_episode_id() -> str:
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    stamp = datetime.now(UTC).strftime("%Y%m%dT%H%M%SZ")
     return f"ep-{stamp}-{uuid.uuid4().hex[:6]}"
 
 
@@ -638,7 +635,7 @@ class Orchestrator:
             turn_dt = _parse_utc_timestamp(latest_turns[-1].get("created_at"))
             if turn_dt is not None:
                 db_elapsed = max(
-                    0.0, (datetime.now(timezone.utc) - turn_dt).total_seconds()
+                    0.0, (datetime.now(UTC) - turn_dt).total_seconds()
                 )
 
         elapsed_candidates = [v for v in (mono_elapsed, db_elapsed) if v is not None]

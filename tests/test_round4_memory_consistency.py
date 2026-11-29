@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta, timezone
 from http import HTTPStatus
 import json
 from pathlib import Path
@@ -150,8 +150,8 @@ class TestNaiveTimezoneConsistency(unittest.TestCase):
         alt_tz = timezone(alt_offset)
 
         # Verify store._is_due treats naive_iso as system local time.
-        before_utc = (local_dt - timedelta(seconds=1)).astimezone(timezone.utc).isoformat()
-        at_utc = local_dt.astimezone(timezone.utc).isoformat()
+        before_utc = (local_dt - timedelta(seconds=1)).astimezone(UTC).isoformat()
+        at_utc = local_dt.astimezone(UTC).isoformat()
         self.assertFalse(_is_due(naive_iso, before_utc))
         self.assertTrue(_is_due(naive_iso, at_utc))
 
