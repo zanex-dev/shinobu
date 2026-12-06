@@ -10,6 +10,7 @@ preserving per-episode L0 prefix immutability (Prefix KV Cache safety).
 from __future__ import annotations
 
 import dataclasses
+from contextlib import contextmanager
 from datetime import UTC, datetime
 import inspect
 import json
@@ -442,7 +443,10 @@ class Orchestrator:
 
         self._freezer: PrefixFreezer = PrefixFreezer()
         self._active_prefix: FrozenPrefix | None = None
-        self._meta_lock = threading.Lock()
+        self._meta_lock = threading.Condition()
+        self._episode_gen = 0
+        self._in_flight_by_ep: dict[str, int] = {}
+        self._rotating = False
         self._in_flight_turns: int = 0
         self._active_cancels: set[threading.Event] = set()
         self._state: str = "idle"
@@ -636,7 +640,7 @@ class Orchestrator:
 
     def check_and_archive_inactive(self) -> dict[str, Any] | None:
         """Zero-token lazy archive if the active episode has >=1 turn and exceeded inactivity TTL."""
-        if self.inactivity_archive_sec <= 0:
+        if self.inactivity_archive_sec <= 0 or self._in_flight_turns or self._rotating:
             return None
 
         ep_id: str | None = (
@@ -904,22 +908,25 @@ class Orchestrator:
         - For a brand new episode, read `store.latest_closed_summary()`, assemble
           and freeze L0 via `load_soul` + `freeze_prefix`, and persist it.
         """
-        requested_id = episode_id.strip() if isinstance(episode_id, str) and episode_id.strip() else None
-        prev_episode_id = (
-            self._active_prefix.episode_id if self._active_prefix is not None else None
-        )
+        with self._meta_lock:
+            self._meta_lock.wait_for(lambda: not self._rotating)
+            requested_id = episode_id.strip() if isinstance(episode_id, str) and episode_id.strip() else None
+            prev_episode_id = self.active_episode_id
 
-        if self._active_prefix is not None:
-            if requested_id is None or requested_id == self._active_prefix.episode_id:
+            if self._active_prefix is not None and requested_id in (None, self._active_prefix.episode_id):
                 existing = self.store.get_episode(self._active_prefix.episode_id)
                 if existing is not None and existing["status"] == "active":
                     return self._active_prefix
                 # Active episode was closed externally; drop cached handle.
                 self._active_prefix = None
 
-        target_id = requested_id or _generate_episode_id()
-        existing_row = self.store.get_episode(target_id)
-        if existing_row is not None:
+            existing_row = self.store.get_episode(requested_id) if requested_id else self.store.get_active_episode()
+            target_id = requested_id or (str(existing_row["id"]) if existing_row else _generate_episode_id())
+            if existing_row is None:
+                frozen = self._freezer.freeze(target_id, load_soul(self.home, yesterday_summary=self.store.latest_closed_summary()))
+                if not verify_frozen(frozen):
+                    raise RuntimeError(f"Prefix verification failed for new episode {target_id!r}")
+                existing_row = self.store.create_or_get_active_episode(target_id, frozen.text, frozen.sha256)
             if existing_row["status"] != "active":
                 raise ValueError(f"Episode {target_id!r} is already {existing_row['status']}")
             restored = FrozenPrefix(
@@ -930,6 +937,7 @@ class Orchestrator:
             )
             if not verify_frozen(restored):
                 raise ValueError(f"Stored prefix SHA-256 mismatch for episode {target_id!r}")
+            self._episode_gen += 1
             self._active_prefix = restored
             if prev_episode_id is not None and restored.episode_id != prev_episode_id:
                 self._last_activity_mono = None
@@ -940,38 +948,6 @@ class Orchestrator:
                     new_episode_id=restored.episode_id,
                 )
             return restored
-
-        yesterday_summary = self.store.latest_closed_summary()
-        ensure_soul_files(self.home)
-        bundle = load_soul(self.home, yesterday_summary=yesterday_summary)
-        frozen = self._freezer.freeze(target_id, bundle)
-        if not verify_frozen(frozen):
-            raise RuntimeError(f"Prefix verification failed for new episode {target_id!r}")
-
-        row = self.store.create_or_get_active_episode(
-            target_id,
-            frozen.text,
-            frozen.sha256,
-        )
-        locked = FrozenPrefix(
-            episode_id=row["id"],
-            text=row["prefix_text"],
-            sha256=row["prefix_sha256"],
-            created_at=row["created_at"],
-        )
-        if not verify_frozen(locked):
-            raise ValueError(f"Persisted prefix SHA-256 mismatch for episode {target_id!r}")
-
-        self._active_prefix = locked
-        if prev_episode_id is not None and locked.episode_id != prev_episode_id:
-            self._last_activity_mono = None
-            self._last_activity_episode_id = None
-            self._reset_episode_reasoning(
-                reason="episode_switch",
-                closed_episode_id=prev_episode_id,
-                new_episode_id=locked.episode_id,
-            )
-        return locked
 
     # ------------------------------------------------------------------
     # Streaming conversation + append-only trailing tool loop
@@ -1011,63 +987,36 @@ class Orchestrator:
         else:
             stored_user_text = text
 
-        self.check_and_archive_inactive()
-
-        frozen = self.ensure_episode()
-        ep_id = frozen.episode_id
-        frozen_prefix_text = frozen.text
-        frozen_sha256 = frozen.sha256
-
-        prior_rows = self.store.get_turns(ep_id, limit=self.history_limit)
-        working_history: list[dict[str, Any]] = [
-            {"role": row["role"], "content": row["content"]}
-            for row in prior_rows
-            if row["role"] != "tool"
-        ]
-
-        # Buffer all turns for this exchange and commit atomically on completion.
-        pending_turns: list[tuple[str, str]] = [("user", stored_user_text)]
-        self._touch_activity(ep_id)
-
         local_cancel = threading.Event()
         combined_cancel = _CombinedCancelEvent(local_cancel, cancel_event)
         with self._meta_lock:
+            self._meta_lock.wait_for(lambda: not self._rotating)
+            self.check_and_archive_inactive()
+            frozen = self.ensure_episode()
+            ep_id, ep_gen = frozen.episode_id, self._episode_gen
             self._in_flight_turns += 1
+            self._in_flight_by_ep[ep_id] = self._in_flight_by_ep.get(ep_id, 0) + 1
             self._active_cancels.add(local_cancel)
-
-        superseded = self._collect_superseded_builtin_tools()
-        recall_block = (
-            ""
-            if "recall_memory" in superseded
-            else _build_auto_recall_block(
-                self.store,
-                text,
-                active_episode_id=ep_id,
-                limit=self.auto_recall_limit,
-                max_chars=self.auto_recall_max_chars,
-            )
-        )
-        initial_user_text = f"{text}{recall_block}" if recall_block else text
-        before_turn_blocks = self._collect_before_turn_blocks(
-            ep_id,
-            text,
-            frozen_prefix_text,
-            working_history,
-        )
-        if before_turn_blocks:
-            initial_user_text = "\n\n".join([initial_user_text, *before_turn_blocks])
-
         mood_queue: list[Event] = []
-        tools = self._collect_tools(ep_id, mood_queue)
-        tool_map: dict[str, ToolSpec] = {t.name: t for t in tools}
-
         assistant_parts: list[str] = []
         tool_rounds = 0
         user_pushed_to_history = False
-        effective_effort = ""
-        state_reset = False
-
+        cancelled_error = None
         try:
+            frozen_prefix_text, frozen_sha256 = frozen.text, frozen.sha256
+            working_history: list[dict[str, Any]] = [
+                {"role": row["role"], "content": row["content"]}
+                for row in self.store.get_turns(ep_id, limit=self.history_limit) if row["role"] != "tool"
+            ]
+            pending_turns: list[tuple[str, str]] = [("user", stored_user_text)]
+            self._touch_activity(ep_id)
+            recall_block = "" if "recall_memory" in self._collect_superseded_builtin_tools() else _build_auto_recall_block(
+                self.store, text, active_episode_id=ep_id,
+                limit=self.auto_recall_limit, max_chars=self.auto_recall_max_chars)
+            initial_user_text = "\n\n".join([text + recall_block, *self._collect_before_turn_blocks(
+                ep_id, text, frozen_prefix_text, working_history)])
+            tools = self._collect_tools(ep_id, mood_queue)
+            tool_map: dict[str, ToolSpec] = {t.name: t for t in tools}
             if combined_cancel.is_set():
                 raise TurnCancelledError("turn cancelled before start")
 
@@ -1231,18 +1180,22 @@ class Orchestrator:
             final_text = "".join(assistant_parts)
             if final_text:
                 pending_turns.append(("assistant", final_text))
-            self.store.append_turn_batch(ep_id, pending_turns)
-            self._touch_activity(ep_id)
+            with self._meta_lock, self.store._lock:
+                if combined_cancel.is_set():
+                    raise TurnCancelledError("turn cancelled before commit")
+                row = self.store.get_episode(ep_id)
+                if (self.active_episode_id != ep_id or self._episode_gen != ep_gen
+                        or row is None or row["status"] != "active"):
+                    raise RuntimeError("episode changed or closed before turn commit")
+                self.store.append_turn_batch(ep_id, pending_turns)
+                self._touch_activity(ep_id)
 
             with self._meta_lock:
                 should_idle = self._in_flight_turns <= 1
             if should_idle:
                 idle_ev = self._transition_state("idle", ep_id)
-                state_reset = True
                 if idle_ev is not None:
                     yield idle_ev
-            else:
-                state_reset = True
 
             yield self._make_event(
                 "done",
@@ -1256,7 +1209,8 @@ class Orchestrator:
                 },
                 ep_id,
             )
-        except TurnCancelledError:
+        except TurnCancelledError as exc:
+            cancelled_error = exc
             raise
         except Exception as exc:
             yield self._make_event("error", {"error": str(exc)}, ep_id)
@@ -1264,113 +1218,96 @@ class Orchestrator:
                 should_idle = self._in_flight_turns <= 1
             if should_idle:
                 idle_ev = self._transition_state("idle", ep_id)
-                state_reset = True
                 if idle_ev is not None:
                     yield idle_ev
-            else:
-                state_reset = True
             raise
         finally:
             with self._meta_lock:
                 self._active_cancels.discard(local_cancel)
-                self._in_flight_turns = max(0, self._in_flight_turns - 1)
-                remaining = self._in_flight_turns
-            if remaining == 0 and not state_reset and self._state != "idle":
-                self._transition_state("idle", ep_id)
-                self._touch_activity(ep_id)
+                self._in_flight_turns -= 1
+                self._in_flight_by_ep[ep_id] -= 1
+                if not self._in_flight_by_ep[ep_id]:
+                    del self._in_flight_by_ep[ep_id]
+                    self._meta_lock.notify_all()
+                if self._in_flight_turns == 0 and self._state != "idle":
+                    self._state = "idle"
+                    self._touch_activity(ep_id)
+                if cancelled_error is not None:
+                    cancelled_error.remaining_turns, cancelled_error.episode_id = self._in_flight_turns, ep_id
 
     # ------------------------------------------------------------------
     # Sleep-time consolidation & episode rotation
     # ------------------------------------------------------------------
 
+    def _release_episode(self, ep_id: str, reason: str) -> None:
+        with self._meta_lock:
+            self._active_prefix = self._last_activity_mono = self._last_activity_episode_id = None
+            self._freezer.release(ep_id)
+        self._reset_episode_reasoning(reason=reason, closed_episode_id=ep_id)
+
+    @contextmanager
+    def _drain_episode(self, drain_timeout_sec: float) -> Iterator[str | None]:
+        deadline = time.monotonic() + max(0.0, float(drain_timeout_sec))
+        with self._meta_lock:
+            if not self._meta_lock.wait_for(lambda: not self._rotating, timeout=deadline - time.monotonic()):
+                raise RuntimeError("episode is rotating")
+            ep_id = self.active_episode_id or (self.store.get_active_episode() or {}).get("id")
+            self._rotating = True
+        try:
+            with self._meta_lock:
+                if not self._meta_lock.wait_for(lambda: not self._in_flight_by_ep.get(ep_id), deadline - time.monotonic()):
+                    raise RuntimeError("episode has active turns in flight")
+            yield ep_id
+        finally:
+            with self._meta_lock:
+                self._rotating = False
+                self._meta_lock.notify_all()
+
     def sleep_and_consolidate(
         self,
         *,
         date_str: str | None = None,
+        drain_timeout_sec: float = 5.0,
     ) -> ConsolidationResult:
         """
         Close and consolidate the currently active episode into journals,
         facts, timemap, and version-backed MEMORY.md; next turn opens a new episode.
         """
-        ep_id: str | None = (
-            self._active_prefix.episode_id if self._active_prefix is not None else None
-        )
-        if ep_id is None:
-            active_ep = self.store.get_active_episode()
-            if active_ep is not None:
-                ep_id = str(active_ep["id"])
-        if ep_id is None:
-            raise RuntimeError("No active episode to consolidate")
+        with self._drain_episode(drain_timeout_sec) as ep_id:
+            if ep_id is None:
+                raise RuntimeError("No active episode to consolidate")
 
-        result = consolidate_episode(
-            home=self.home,
-            store=self.store,
-            engine=self.consolidator_engine,
-            episode_id=ep_id,
-            date_str=date_str,
-            close_episode=True,
-        )
+            result = consolidate_episode(
+                self.home, self.store, self.consolidator_engine, ep_id, date_str=date_str, close_episode=True)
 
-        self._active_prefix = None
-        if callable(getattr(self._freezer, "release", None)):
-            self._freezer.release(ep_id)
-        self._last_activity_mono = None
-        self._last_activity_episode_id = None
-        self._reset_episode_reasoning(
-            reason="sleep_and_consolidate",
-            closed_episode_id=ep_id,
-        )
+            row = self.store.get_episode(ep_id)
+            if result.parse_failed or row is None or row["status"] == "active":
+                return result
 
+            self._release_episode(ep_id, "sleep_and_consolidate")
         self._emit_hook("episode_consolidated", result)
         return result
 
-    def archive_and_reset(self, *, summary: str = "") -> dict[str, Any]:
+    def archive_and_reset(self, *, summary: str = "", drain_timeout_sec: float = 5.0) -> dict[str, Any]:
         """
         Fast-archive the active episode without invoking any LLM consolidator,
         preserving all turns in SQLite so the next message starts a clean episode.
         """
-        ep_id: str | None = (
-            self._active_prefix.episode_id if self._active_prefix is not None else None
-        )
-        if ep_id is None:
-            active_ep = self.store.get_active_episode()
-            if active_ep is not None:
-                ep_id = str(active_ep["id"])
-        if ep_id is None:
-            return {
-                "status": "idle",
-                "closed_episode_id": None,
-                "turn_count": 0,
-            }
+        with self._drain_episode(drain_timeout_sec) as ep_id:
+            if ep_id is None:
+                return {"status": "idle", "closed_episode_id": None, "turn_count": 0}
 
-        turn_count = self.store.count_turns(ep_id)
-        final_summary = summary.strip() or "(手动快速归档)"
-        self.store.close_episode(ep_id, final_summary)
+            turn_count = self.store.count_turns(ep_id)
+            final_summary = summary.strip() or "(手动快速归档)"
+            self.store.close_episode(ep_id, final_summary)
 
-        self._active_prefix = None
-        if callable(getattr(self._freezer, "release", None)):
-            self._freezer.release(ep_id)
-        self._last_activity_mono = None
-        self._last_activity_episode_id = None
-        self._reset_episode_reasoning(
-            reason="archive_and_reset",
-            closed_episode_id=ep_id,
-        )
+            self._release_episode(ep_id, "archive_and_reset")
+            result = {"closed_episode_id": ep_id, "turn_count": turn_count}
         self._emit_hook(
             "episode_archived",
-            {
-                "episode_id": ep_id,
-                "closed_episode_id": ep_id,
-                "turn_count": turn_count,
-                "summary": final_summary,
-            },
+            {"episode_id": ep_id, "summary": final_summary, **result},
         )
-
-        return {
-            "status": "archived",
-            "closed_episode_id": ep_id,
-            "turn_count": turn_count,
-        }
+        return {"status": "archived", **result}
 
 
 __all__ = ["Orchestrator"]

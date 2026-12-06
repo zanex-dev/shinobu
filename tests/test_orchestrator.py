@@ -3,7 +3,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import json
+import threading
+from unittest.mock import patch
 from pathlib import Path
 import tempfile
 import unittest
@@ -13,7 +16,7 @@ from shinobu_core.engines.mock_engine import MockEngine
 from shinobu_core.memory.consolidator import ConsolidationResult, consolidate_episode
 from shinobu_core.memory.store import MemoryStore
 from shinobu_core.protocol.engine import ToolSpec, TurnRequest
-from shinobu_core.runtime.orchestrator import Orchestrator
+from shinobu_core.runtime.orchestrator import Orchestrator, load_soul
 from shinobu_core.soul.prefix_freezer import verify_frozen
 
 
@@ -396,6 +399,74 @@ class TestHeartbeatAutoSleep(unittest.TestCase):
 
 
 class TestEpisodeRecoveryAndFastReset(unittest.TestCase):
+    def test_concurrent_first_turns_share_episode(self) -> None:
+        import time
+        orch = Orchestrator(self.home, self.store, MockEngine())
+        start = threading.Barrier(2)
+        def send():
+            start.wait(timeout=2)
+            return list(orch.send_message("first", ephemeral=True))
+        def slow_load(*args, **kwargs):
+            time.sleep(0.05)
+            return load_soul(*args, **kwargs)
+        with patch("shinobu_core.runtime.orchestrator.load_soul", side_effect=slow_load), ThreadPoolExecutor(2) as pool:
+            futures = [pool.submit(send) for _ in range(2)]
+            episodes = {f.result(timeout=3)[-1].episode_id for f in futures}
+        self.assertEqual((len(episodes), sum(row["status"] == "active" for row in self.store.list_episodes())), (1, 1))
+        self.assertEqual(Orchestrator(self.home, self.store, MockEngine()).ensure_episode().episode_id, orch.active_episode_id)
+
+    def test_rotation_drains_and_rejects_external_close(self) -> None:
+        orch = Orchestrator(self.home, self.store, MockEngine())
+        turn = orch.send_message("pending")
+        ep_id = next(turn).episode_id
+        with self.assertRaisesRegex(RuntimeError, "active turns in flight"):
+            orch.archive_and_reset(drain_timeout_sec=0.01)
+        with ThreadPoolExecutor(1) as pool:
+            archived = pool.submit(orch.archive_and_reset)
+            with self.assertRaises(TimeoutError):
+                archived.result(timeout=0.05)
+            list(turn)
+            result = archived.result(timeout=2)
+        self.assertEqual((result["turn_count"], self.store.count_turns(ep_id)), (2, 2))
+        turn = orch.send_message("externally closed")
+        ep_id = next(turn).episode_id
+        self.store.close_episode(ep_id, "external")
+        with self.assertRaisesRegex(RuntimeError, "episode changed or closed"):
+            list(turn)
+        self.assertEqual((self.store.count_turns(ep_id), orch._in_flight_turns), (0, 0))
+
+    def test_failed_consolidation_keeps_prefix_and_reasoning(self) -> None:
+        from dataclasses import replace
+        orch = Orchestrator(self.home, self.store, MockEngine(), kernel=self.kernel)
+        prefix = orch.ensure_episode()
+        orch.set_manual_reasoning_effort("high")
+        entered, resume = threading.Event(), threading.Event()
+        def invalid_json(*_):
+            self.assertFalse(orch._meta_lock._is_owned())
+            entered.set()
+            self.assertTrue(resume.wait(2))
+            return "invalid-json"
+        with patch.object(orch.consolidator_engine, "complete_json", side_effect=invalid_json), \
+                patch.object(orch._freezer, "release") as release, patch.object(orch, "_emit_hook") as hook, ThreadPoolExecutor(2) as pool:
+            sleeping = pool.submit(orch.sleep_and_consolidate)
+            try:
+                self.assertTrue(entered.wait(1))
+                waiting = pool.submit(orch.archive_and_reset, drain_timeout_sec=0.01)
+                with self.assertRaisesRegex(RuntimeError, "episode is rotating"):
+                    waiting.result(timeout=0.3)
+                self.assertTrue(orch._rotating)
+            finally:
+                resume.set()
+            result = sleeping.result(timeout=1)
+            self.assertEqual((orch._rotating, result.parse_failed), (False, True))
+            with patch("shinobu_core.runtime.orchestrator.consolidate_episode", return_value=replace(result, parse_failed=False)):
+                self.assertFalse(orch.sleep_and_consolidate().parse_failed)
+            self.assertEqual((release.call_count, hook.call_count), (0, 0))
+        self.assertIs(orch.active_prefix, prefix)
+        self.assertEqual((self.store.get_episode(prefix.episode_id)["status"], orch.reasoning_snapshot()["manual_effort"]), ("active", "high"))
+        list(orch.send_message("continue"))
+        self.assertEqual(orch.active_episode_id, prefix.episode_id)
+
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.home = Path(self._tmpdir.name) / "shinobu_home"

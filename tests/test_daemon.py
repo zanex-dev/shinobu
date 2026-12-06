@@ -13,11 +13,13 @@ import tempfile
 import threading
 import time
 import unittest
+from unittest.mock import patch
 from typing import Any, Iterator
 from urllib import error as urllib_error
 from urllib import request as urllib_request
 
 from shinobu_core.memory.store import MemoryStore
+from shinobu_core.protocol.engine import TurnCancelledError
 from shinobu_core.protocol.events import Event, EventKind
 from shinobu_core.runtime.heartbeat import HeartbeatLoop
 from shinobu_core.runtime.orchestrator import Orchestrator
@@ -223,6 +225,133 @@ class TestPetStateMachineAndHeartbeat(unittest.TestCase):
 
 
 class TestDaemonServer(unittest.TestCase):
+    def test_stale_cancellation_preserves_new_turn_and_episode(self) -> None:
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            handler = object.__new__(daemon._httpd.RequestHandlerClass)
+            handler.server = daemon._httpd
+            cancel, other_cancel = threading.Event(), threading.Event()
+            old = self.orch.send_message("A", cancel_event=cancel)
+            daemon.publish_event(next(old))
+            daemon.publish_event(next(old))
+            other = self.orch.send_message("other", cancel_event=other_cancel)
+            daemon.publish_event(next(other))
+            self.assertEqual(self.orch._in_flight_turns, 2)
+            for turn, signal, remaining, state in ((old, cancel, 1, "thinking"), (other, other_cancel, 0, "idle")):
+                signal.set()
+                with self.assertRaises(TurnCancelledError) as caught:
+                    list(turn)
+                self.assertEqual(caught.exception.remaining_turns, remaining)
+                handler._publish_cancelled(caught.exception)
+                self.assertEqual((self.orch.state, self.sm.state), (state, state))
+            publish = daemon.publish_event
+            def record(event):
+                self.assertTrue(self.orch._meta_lock._is_owned())
+                publish(event)
+            for rotate in (False, True):
+                if rotate:
+                    self.orch.archive_and_reset()
+                live = self.orch.send_message("B")
+                try:
+                    daemon.publish_event(next(live))
+                    with patch.object(daemon, "publish_event", side_effect=record) as recorded:
+                        events = handler._publish_cancelled(caught.exception)
+                        handler._finish_chat(old)
+                    self.assertEqual((recorded.call_count, self.orch.state, self.sm.state), (1, "thinking", "thinking"))
+                    self.assertEqual((self.orch._in_flight_turns, [e.payload["remaining_turns"] for e in events]), (1, [1]))
+                finally:
+                    handler._finish_chat(live)
+            self.sm.transition("sleepy")
+            events = handler._publish_cancelled(caught.exception)
+            handler._finish_chat(old)
+            self.assertEqual((self.sm.state, [e.kind for e in events]), ("sleepy", [EventKind.CANCELLED]))
+
+    def test_unauthenticated_body_drip_has_absolute_deadline(self) -> None:
+        from contextlib import closing
+        import select
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            for interval in (None, 0.05):
+                with closing(http.client.HTTPConnection(daemon.host, daemon.port, timeout=1.5)) as conn:
+                    conn.putrequest("POST", "/chat")
+                    conn.putheader("Content-Length", "1024")
+                    conn.endheaders()
+                    start = time.monotonic()
+                    while not select.select([conn.sock], [], [], interval or 1)[0]:
+                        self.assertLess(time.monotonic() - start, 1)
+                        if interval:
+                            conn.sock.sendall(b"x")
+                    self.assertEqual(conn.getresponse().status, 401)
+                    self.assertLess(time.monotonic() - start, 1)
+
+    def test_http_lifecycle_boundaries(self) -> None:
+        from shinobu_core.server.daemon import _parse_chat_attachments
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            for date in ("../../escape", "2026-02-30", "2026-2-03", "2026-01-01\n", True):
+                code, body = _http_json(f"{daemon.url}/api/sleep", method="POST",
+                                        token=daemon.token, body={"date_str": date})
+                self.assertEqual((code, body), (400, {"error": "invalid_date_str"}))
+            file = self.home / "attachment.bin"
+            file.write_bytes(b"12345")
+            att = {"kind": "file", "mime_type": "text/plain", "filename": file.name,
+                   "local_path": str(file), "size_bytes": 0}
+            self.assertEqual(_parse_chat_attachments([att])[0].size_bytes, 5)
+            with patch("shinobu_core.server.daemon.MAX_ATTACHMENT_BYTES", 4):
+                code, _ = _http_json(f"{daemon.url}/api/chat", method="POST", token=daemon.token,
+                                     body={"attachments": [att], "stream": False})
+                self.assertEqual(code, 400)
+            for path in (self.home, self.home / "missing"):
+                att["local_path"] = str(path)
+                with self.assertRaises(ValueError):
+                    _parse_chat_attachments([att])
+            prefix = self.orch.ensure_episode()
+            with patch.object(self.engine, "complete_json", return_value="invalid-json"):
+                code, body = _http_json(f"{daemon.url}/sleep", method="POST", token=daemon.token, body={})
+            self.assertEqual((code, body["status"], self.sm.state), (409, "parse_failed", "idle"))
+            self.assertIs(self.orch.active_prefix, prefix)
+            with patch.object(self.orch, "archive_and_reset", side_effect=RuntimeError("episode has active turns in flight")):
+                code, _ = _http_json(f"{daemon.url}/api/episodes/new", method="POST", token=daemon.token, body={})
+            self.assertEqual(code, 409)
+
+    def test_cancel_publishes_state_for_chat_and_v1(self) -> None:
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            handler = object.__new__(daemon._httpd.RequestHandlerClass)
+            handler.server = daemon._httpd
+            forward = daemon.publish_event
+            def publish(event):
+                forward(event)
+                if event.kind == EventKind.DONE:
+                    self.orch.cancel_active_turns()
+                    with self.assertRaises(TurnCancelledError) as caught:
+                        list(pending)
+                    handler._publish_cancelled(caught.exception)
+                    self.assertEqual((caught.exception.remaining_turns, self.sm.state), (1, "speaking"))
+                if event.payload.get("reason") == "turn_finished":
+                    self.assertEqual((self.orch._meta_lock._is_owned(), self.orch._in_flight_turns), (True, 0))
+            for path in ("/api/chat", "/v1/chat/completions"):
+                for stream, finish in ((False, False), (True, False), (False, True), (True, True)):
+                    pending = self.orch.send_message("A")
+                    if finish:
+                        forward(next(pending))
+                    with self.subTest(path=path, stream=stream, finish=finish), \
+                            patch.object(self.engine, "stream_turn", side_effect=self.engine.stream_turn if finish else TurnCancelledError("cancelled")), \
+                            patch.object(daemon, "publish_event", side_effect=publish) as recorded:
+                        try:
+                            body = {"text": "B", "messages": [{"role": "user", "content": "B"}], "stream": stream}
+                            req = urllib_request.Request(f"{daemon.url}{path}", data=json.dumps(body).encode(),
+                                                         headers={"Authorization": f"Bearer {daemon.token}"})
+                            with urllib_request.urlopen(req, timeout=3) as resp:
+                                response = resp.read()
+                            self.assertEqual((self.orch.state, self.sm.snapshot()["state"]), ("idle", "idle"))
+                            published = [call.args[0] for call in recorded.call_args_list]
+                            if finish:
+                                self.assertEqual((published[-1].kind, published[-1].payload), (EventKind.STATE_CHANGED,
+                                    {"state": "idle", "reason": "turn_finished", "episode_id": self.orch.active_episode_id}))
+                            else:
+                                self.assertIn(b"cancelled", response)
+                                self.assertTrue(any(e.kind == EventKind.CANCELLED and e.payload["remaining_turns"] == 0 for e in published))
+                                self.assertTrue(any(e.kind == EventKind.STATE_CHANGED and e.payload.get("reason") == "cancelled" for e in published))
+                        finally:
+                            pending.close()
+
     def setUp(self) -> None:
         self._tmpdir = tempfile.TemporaryDirectory()
         self.home = Path(self._tmpdir.name) / "shinobu_home"

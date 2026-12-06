@@ -242,6 +242,9 @@ class PetStateMachine:
                     episode_id=event.episode_id,
                     touch_activity=False if is_idle_auto else None,
                 )
+        elif event.kind == EventKind.CANCELLED:
+            if payload.get("remaining_turns", 0) == 0:
+                self.transition("idle", reason="cancelled", episode_id=event.episode_id)
         elif event.kind == EventKind.MOOD_CHANGED:
             candidate_mood = (
                 payload.get("mood")

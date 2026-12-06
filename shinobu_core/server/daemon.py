@@ -28,6 +28,7 @@ from pathlib import Path
 import queue
 import re
 import secrets
+import stat
 import threading
 import time
 from typing import Any
@@ -40,7 +41,7 @@ from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.mcp.client import McpClientManager, McpStdioClient
 from shinobu_core.mcp.server import LoopbackDaemonBackend, McpStdioServer
 from shinobu_core.memory.consolidator import compact_memory
-from shinobu_core.protocol.engine import MediaAttachment
+from shinobu_core.protocol.engine import MediaAttachment, TurnCancelledError
 from shinobu_core.protocol.events import Event, EventKind
 from shinobu_core.runtime.heartbeat import HeartbeatLoop
 from shinobu_core.runtime.orchestrator import Orchestrator
@@ -106,6 +107,14 @@ def _parse_chat_attachments(raw_attachments: Any) -> tuple[MediaAttachment, ...]
             )
         elif not att.local_path:
             raise ValueError("attachment requires data_b64 or local_path")
+        else:
+            try:
+                st = Path(att.local_path.strip()).expanduser().stat()
+            except (OSError, ValueError) as exc:
+                raise ValueError("invalid attachment path") from exc
+            if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ATTACHMENT_BYTES:
+                raise ValueError("attachment must be a regular file within size limit")
+            att = dataclasses.replace(att, size_bytes=st.st_size)
         parsed.append(att)
     return tuple(parsed)
 _AVATAR_MIME_TYPES: dict[str, str] = {
@@ -299,10 +308,23 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         if raw_len:
             try:
                 body_len = int(raw_len.strip())
-                if 0 < body_len <= MAX_BODY_BYTES:
-                    _ = self.rfile.read(body_len)
-            except Exception:
-                pass
+                if 0 < body_len <= 65536:
+                    old_timeout = self.connection.gettimeout()
+                    try:
+                        deadline = time.monotonic() + 0.25
+                        while body_len and (budget := deadline - time.monotonic()) > 0:
+                            self.connection.settimeout(budget)
+                            chunk = self.rfile.read1(min(body_len, 4096))
+                            if not chunk:
+                                raise ConnectionError("incomplete unauthenticated body")
+                            body_len -= len(chunk)
+                        self.close_connection = self.close_connection or body_len > 0
+                    finally:
+                        self.connection.settimeout(old_timeout)
+                elif body_len != 0:
+                    self.close_connection = True
+            except (OSError, ValueError):
+                self.close_connection = True
         headers = {"WWW-Authenticate": "Bearer"}
         if extra_headers:
             headers.update(extra_headers)
@@ -337,6 +359,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         *,
         allow_empty: bool = False,
         extra_headers: dict[str, str] | None = None,
+        max_bytes: int = MAX_BODY_BYTES,
     ) -> dict[str, Any] | None:
         raw_len = self.headers.get("Content-Length")
         if raw_len is None or not raw_len.strip():
@@ -357,7 +380,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 extra_headers=extra_headers,
             )
             return None
-        if length < 0 or length > MAX_BODY_BYTES:
+        if length < 0 or length > max_bytes:
             self._send_json(
                 HTTPStatus.REQUEST_ENTITY_TOO_LARGE,
                 {"error": "body_too_large"},
@@ -373,7 +396,16 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 extra_headers=extra_headers,
             )
             return None
-        raw_bytes = self.rfile.read(length)
+        old_timeout = self.connection.gettimeout()
+        try:
+            self.connection.settimeout(30.0)
+            raw_bytes = self.rfile.read(length)
+        except OSError:
+            self.close_connection = True
+            self._send_json(HTTPStatus.REQUEST_TIMEOUT, {"error": "body_read_timeout"}, extra_headers=extra_headers)
+            return None
+        finally:
+            self.connection.settimeout(old_timeout)
         try:
             data = json.loads(raw_bytes.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
@@ -530,7 +562,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         if not self._check_auth(extra_headers=cors_v1):
             return
 
-        if path == "/chat":
+        if path in ("/chat", "/api/chat"):
             self._handle_chat()
             return
 
@@ -542,7 +574,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._handle_v1_chat_completions()
             return
 
-        if path == "/sleep":
+        if path in ("/sleep", "/api/sleep"):
             self._handle_sleep()
             return
 
@@ -948,25 +980,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._ctx.broker.unsubscribe(sub_queue)
 
     def _handle_chat(self) -> None:
-        raw_cl = self.headers.get("Content-Length", "0")
-        try:
-            content_length = int(raw_cl)
-        except ValueError:
-            content_length = -1
-
-        if MAX_BODY_BYTES < content_length <= MAX_CHAT_BODY_BYTES:
-            raw_bytes = self.rfile.read(content_length)
-            try:
-                parsed_body = json.loads(raw_bytes.decode("utf-8"))
-            except (UnicodeDecodeError, json.JSONDecodeError):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                return
-            if not isinstance(parsed_body, dict):
-                self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_json"})
-                return
-            body: dict[str, Any] | None = parsed_body
-        else:
-            body = self._read_json_body(allow_empty=False)
+        body = self._read_json_body(allow_empty=False, max_bytes=MAX_CHAT_BODY_BYTES)
         if body is None:
             return
         try:
@@ -997,19 +1011,13 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         self._ctx.state_machine.touch()
 
         if not stream:
-            from shinobu_core.protocol.engine import TurnCancelledError
-
             events_out: list[dict[str, Any]] = []
             final_text = ""
             episode_id = self._ctx.orchestrator.active_episode_id or ""
             acquired = self._ctx.chat_lock.acquire(blocking=not allow_parallel)
             ephemeral = not acquired
+            turn_iter = self._ctx.orchestrator.send_message(text_str, attachments=attachments, ephemeral=ephemeral)
             try:
-                turn_iter = self._ctx.orchestrator.send_message(
-                    text_str,
-                    attachments=attachments,
-                    ephemeral=ephemeral,
-                )
                 for ev in turn_iter:
                     self._ctx.publish_event(ev)
                     events_out.append(ev.to_dict())
@@ -1017,7 +1025,9 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                         episode_id = ev.episode_id
                     if ev.kind == "done" and isinstance(ev.payload, dict):
                         final_text = str(ev.payload.get("text", ""))
-            except TurnCancelledError:
+            except TurnCancelledError as exc:
+                episode_id = exc.episode_id
+                events_out.extend(ev.to_dict() for ev in self._publish_cancelled(exc))
                 self._send_json(
                     HTTPStatus.OK,
                     {
@@ -1036,6 +1046,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 )
                 return
             finally:
+                self._finish_chat(turn_iter)
                 if acquired:
                     self._ctx.chat_lock.release()
             self._send_json(
@@ -1060,37 +1071,22 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         stop_event = threading.Event()
 
         def _chat_worker() -> None:
-            from shinobu_core.protocol.engine import TurnCancelledError
-
             acquired = self._ctx.chat_lock.acquire(blocking=not allow_parallel)
             ephemeral = not acquired
-            episode_id = self._ctx.orchestrator.active_episode_id or ""
+            turn_iter = self._ctx.orchestrator.send_message(
+                text_str, attachments=attachments, ephemeral=ephemeral, cancel_event=stop_event)
             try:
-                turn_iter = self._ctx.orchestrator.send_message(
-                    text_str,
-                    attachments=attachments,
-                    ephemeral=ephemeral,
-                    cancel_event=stop_event,
-                )
                 for ev in turn_iter:
-                    if stop_event.is_set():
-                        break
-                    if ev.episode_id:
-                        episode_id = ev.episode_id
                     self._ctx.publish_event(ev)
                     ev_queue.put(ev)
-            except TurnCancelledError:
-                ev_queue.put(
-                    Event(
-                        kind="cancelled",
-                        payload={"cancelled": True},
-                        episode_id=episode_id,
-                    )
-                )
+            except TurnCancelledError as exc:
+                for ev in self._publish_cancelled(exc):
+                    ev_queue.put(ev)
             except Exception as exc:
                 logging.getLogger(__name__).exception("Chat request failed: %s", exc)
                 ev_queue.put(Event(kind="error", payload={"error": str(exc)}))
             finally:
+                self._finish_chat(turn_iter)
                 if acquired:
                     self._ctx.chat_lock.release()
                 ev_queue.put(None)
@@ -1121,6 +1117,28 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         cancel_fn = getattr(self._ctx.orchestrator, "cancel_active_turns", None)
         cancelled = int(cancel_fn() or 0) if callable(cancel_fn) else 0
         self._send_json(HTTPStatus.OK, {"ok": True, "cancelled": cancelled})
+
+    def _publish_cancelled(self, exc: TurnCancelledError) -> list[Event]:
+        orch = self._ctx.orchestrator
+        with orch._meta_lock:
+            episode_id, remaining = exc.episode_id, orch._in_flight_turns
+            events = [Event(EventKind.CANCELLED, {"cancelled": True, "remaining_turns": remaining}, episode_id=episode_id)]
+            if remaining == 0 and episode_id == orch.active_episode_id and orch.state == "idle":
+                events.append(Event(EventKind.STATE_CHANGED,
+                                    {"state": "idle", "reason": "cancelled", "episode_id": episode_id}, episode_id=episode_id))
+            for ev in events:
+                self._ctx.publish_event(ev)
+            return events
+
+    def _finish_chat(self, turn_iter) -> None:
+        turn_iter.close()
+        orch = self._ctx.orchestrator
+        with orch._meta_lock:
+            if (orch._in_flight_turns == 0 and orch.state == "idle"
+                    and self._ctx.state_machine.state in ("thinking", "speaking")):
+                episode_id = orch.active_episode_id or ""
+                self._ctx.publish_event(Event(EventKind.STATE_CHANGED,
+                    {"state": "idle", "reason": "turn_finished", "episode_id": episode_id}, episode_id=episode_id))
 
     def _handle_v1_models(self) -> None:
         self._send_json(
@@ -1156,12 +1174,13 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         created = int(time.time())
         self._ctx.state_machine.touch()
 
+        turn_iter = self._ctx.orchestrator.send_message(user_text)
         if not stream:
             delta_parts: list[str] = []
             final_text = ""
             try:
                 with self._ctx.chat_lock:
-                    for ev in self._ctx.orchestrator.send_message(user_text):
+                    for ev in turn_iter:
                         self._ctx.publish_event(ev)
                         if ev.kind == "token_delta" and isinstance(ev.payload, dict):
                             piece = ev.payload.get("delta")
@@ -1171,6 +1190,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                                 delta_parts.append(piece)
                         elif ev.kind == "done" and isinstance(ev.payload, dict):
                             final_text = str(ev.payload.get("text", ""))
+            except TurnCancelledError as exc:
+                self._publish_cancelled(exc)
+                self._send_json(HTTPStatus.OK, {"cancelled": True}, extra_headers=cors_headers)
+                return
             except Exception as exc:
                 self._send_json(
                     HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -1182,6 +1205,8 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                     extra_headers=cors_headers,
                 )
                 return
+            finally:
+                self._finish_chat(turn_iter)
 
             if not final_text and delta_parts:
                 final_text = "".join(delta_parts)
@@ -1212,7 +1237,7 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
 
             sent_content = False
             with self._ctx.chat_lock:
-                for ev in self._ctx.orchestrator.send_message(user_text):
+                for ev in turn_iter:
                     self._ctx.publish_event(ev)
                     if ev.kind == "token_delta" and isinstance(ev.payload, dict):
                         piece = ev.payload.get("delta")
@@ -1253,6 +1278,11 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self.wfile.write(format_openai_sse_chunk(stop_chunk))
             self.wfile.write(OPENAI_SSE_DONE)
             self.wfile.flush()
+        except TurnCancelledError as exc:
+            self._publish_cancelled(exc)
+            self.wfile.write(format_openai_sse_chunk({"cancelled": True}))
+            self.wfile.write(OPENAI_SSE_DONE)
+            self.wfile.flush()
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             return
         except Exception as exc:
@@ -1267,19 +1297,25 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 self.wfile.flush()
             except OSError:
                 pass
+        finally:
+            self._finish_chat(turn_iter)
 
     def _handle_sleep(self) -> None:
         body = self._read_json_body(allow_empty=True)
         if body is None:
             return
         date_str = body.get("date_str")
-        if date_str is not None and not isinstance(date_str, str):
+        try:
+            if date_str not in (None, ""):
+                if not isinstance(date_str, str) or not re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", date_str):
+                    raise ValueError("invalid date")
+                datetime.strptime(date_str, "%Y-%m-%d")
+        except ValueError:
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_date_str"})
             return
 
         try:
-            with self._ctx.chat_lock:
-                result = self._ctx.orchestrator.sleep_and_consolidate(date_str=date_str)
+            result = self._ctx.orchestrator.sleep_and_consolidate(date_str=date_str)
         except RuntimeError as exc:
             self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
             return
@@ -1288,6 +1324,12 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "sleep_failed", "detail": str(exc)},
             )
+            return
+
+        row = self._ctx.orchestrator.store.get_episode(result.episode_id)
+        if result.parse_failed or row is None or row["status"] == "active":
+            status = "parse_failed" if result.parse_failed else "not_closed"
+            self._send_json(HTTPStatus.CONFLICT, {"status": status, "result": _serialize_result(result)})
             return
 
         sleep_ev = self._ctx.state_machine.transition(
@@ -1387,8 +1429,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             return
 
         try:
-            with self._ctx.chat_lock:
-                result = self._ctx.orchestrator.archive_and_reset(summary=summary)
+            result = self._ctx.orchestrator.archive_and_reset(summary=summary)
+        except RuntimeError as exc:
+            self._send_json(HTTPStatus.CONFLICT, {"error": str(exc)})
+            return
         except Exception as exc:
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
@@ -2694,7 +2738,8 @@ class DaemonServer:
 
     def publish_event(self, event: Event) -> None:
         """Sync state machine (if applicable) and fan-out event to SSE subscribers."""
-        self.state_machine.apply_event(event)
+        if event.kind != EventKind.CANCELLED or event.episode_id == self.orchestrator.active_episode_id:
+            self.state_machine.apply_event(event)
         self.broker.publish(event)
 
     def _write_endpoint_file(self) -> dict[str, Any]:
