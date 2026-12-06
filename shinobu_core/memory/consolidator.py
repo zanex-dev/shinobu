@@ -16,7 +16,7 @@ without mutating any active L0 prefix, then:
 from __future__ import annotations
 
 from dataclasses import dataclass
-from datetime import UTC, datetime
+from datetime import UTC, date, datetime
 import json
 import logging
 import os
@@ -31,7 +31,6 @@ from shinobu_core.memory.store import MemoryStore
 from shinobu_core.protocol.engine import EngineAdapter
 from shinobu_core.soul.loader import ensure_soul_files, normalize_markdown
 
-_VERSION_RE = re.compile(r"^MEMORY_v(\d+)\.md$")
 logger = logging.getLogger(__name__)
 
 _CONSOLIDATOR_SYSTEM_PROMPT = (
@@ -92,6 +91,24 @@ def _resolve_home(home: Path | str | None) -> Path:
     if home is None:
         return default_home()
     return Path(home)
+
+
+def _validate_date_label(value: str | None) -> str:
+    if value is None:
+        return datetime.now().strftime("%Y-%m-%d")
+    if not isinstance(value, str) or re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value) is None:
+        raise ValueError("date label must be YYYY-MM-DD")
+    date.fromisoformat(value)
+    return value
+
+
+def _journal_path(home_path: Path, date_label: str) -> Path:
+    journals_dir = home_path / "journals"
+    path = journals_dir / f"{_validate_date_label(date_label)}.md"
+    journals_root = journals_dir.resolve()
+    if not journals_root.is_relative_to(home_path.resolve()) or not path.resolve().is_relative_to(journals_root):
+        raise ValueError("journal path must stay within home/journals")
+    return path
 
 
 def _format_transcript(turns: list[dict[str, Any]]) -> str:
@@ -191,20 +208,30 @@ def _normalize_memory_entries(raw: Any) -> list[str]:
 
 
 def _backup_memory_md(memory_path: Path, versions_dir: Path) -> Path | None:
-    """Copy existing MEMORY.md to `_versions/MEMORY_vN.md` without overwriting prior backups."""
+    """Copy an existing document to an exclusively created, incrementing version backup."""
     if not memory_path.exists():
         return None
     versions_dir.mkdir(parents=True, exist_ok=True)
+    version_re = re.compile(rf"^{re.escape(memory_path.stem)}_v(\d+){re.escape(memory_path.suffix)}$")
     max_version = 0
     for entry in versions_dir.iterdir():
         if not entry.is_file():
             continue
-        match = _VERSION_RE.match(entry.name)
+        match = version_re.match(entry.name)
         if match:
             max_version = max(max_version, int(match.group(1)))
-    backup_path = versions_dir / f"MEMORY_v{max_version + 1}.md"
-    shutil.copy2(memory_path, backup_path)
-    return backup_path
+    while True:
+        max_version += 1
+        backup_path = versions_dir / f"{memory_path.stem}_v{max_version}{memory_path.suffix}"
+        try:
+            target = backup_path.open("xb")
+        except FileExistsError:
+            continue
+        with target, memory_path.open("rb") as source:
+            shutil.copyfileobj(source, target)
+            target.flush()
+            os.fsync(target.fileno())
+        return backup_path
 
 
 def _append_journal(
@@ -214,18 +241,26 @@ def _append_journal(
     summary: str,
     new_facts: list[dict[str, Any]],
     open_loops: list[dict[str, Any]],
+    *,
+    created_at: str | None = None,
 ) -> Path:
-    journals_dir = home_path / "journals"
+    date_label = _validate_date_label(date_label)
+    journal_path = _journal_path(home_path, date_label)
+    journals_dir = journal_path.parent
     journals_dir.mkdir(parents=True, exist_ok=True)
-    journal_path = journals_dir / f"{date_label}.md"
+    existing = journal_path.read_text(encoding="utf-8") if journal_path.exists() else ""
+    start = f"<!-- shinobu:episode:{episode_id}:start -->"
+    end = f"<!-- shinobu:episode:{episode_id}:end -->"
+    if start in existing and end in existing[existing.index(start) + len(start):]:
+        return journal_path
 
-    now_iso = _utc_now_iso()
     lines: list[str] = []
-    if not journal_path.exists():
+    if not existing:
         lines.append(f"# Journal {date_label}")
         lines.append("")
 
-    lines.append(f"## Episode `{episode_id}` ({now_iso})")
+    lines.append(start)
+    lines.append(f"## Episode `{episode_id}` ({created_at or _utc_now_iso()})")
     lines.append("")
     lines.append(f"**Summary**: {summary}")
     if new_facts:
@@ -240,11 +275,10 @@ def _append_journal(
         lines.append("### Open Loops")
         for loop in open_loops:
             lines.append(f"- [{loop['trigger_at']}] {loop['label']}")
-    lines.append("")
-
+    lines.extend([end, ""])
     block = "\n".join(lines) + "\n"
-    with journal_path.open("a", encoding="utf-8", newline="\n") as fh:
-        fh.write(block)
+    _backup_memory_md(journal_path, journals_dir / "_versions")
+    _atomic_write_text(_journal_path(home_path, date_label), existing + "\n" + block)
     return journal_path
 
 
@@ -260,7 +294,10 @@ def _update_memory_md(
     soul_dir = ensure_soul_files(home_path)
     memory_path = soul_dir / "MEMORY.md"
     existing_raw = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
-    existing_norm = normalize_markdown(existing_raw)
+    start = f"<!-- shinobu:episode:{episode_id}:start -->"
+    end = f"<!-- shinobu:episode:{episode_id}:end -->"
+    if start in existing_raw and end in existing_raw[existing_raw.index(start) + len(start):]:
+        return memory_path
 
     bullets: list[str] = []
     for entry in memory_entries:
@@ -283,10 +320,10 @@ def _update_memory_md(
 
     _backup_memory_md(memory_path, home_path / "_versions")
 
-    section_lines = [f"## Consolidated {date_label} ({episode_id})", *deduped]
+    section_lines = [start, f"## Consolidated {date_label} ({episode_id})", *deduped, end]
     addition = "\n".join(section_lines)
-    updated = f"{existing_norm}\n\n{addition}\n" if existing_norm else f"{addition}\n"
-    memory_path.write_text(updated, encoding="utf-8", newline="\n")
+    updated = f"{existing_raw}\n\n{addition}\n"
+    _atomic_write_text(memory_path, updated)
     return memory_path
 
 
@@ -316,120 +353,80 @@ def consolidate_episode(
         raise KeyError(f"Episode not found: {ep_id}")
 
     home_path = _resolve_home(home)
-    soul_dir = ensure_soul_files(home_path)
-    memory_path = soul_dir / "MEMORY.md"
-    existing_memory = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
+    run = store.get_consolidation_run(ep_id)
+    date_label = _validate_date_label(run["date_label"] if run and date_str is None else date_str)
+    if run and date_label != run["date_label"]:
+        raise ValueError("date_str conflicts with prepared consolidation")
+    journal_path = _journal_path(home_path, date_label)
+    if run is None:
+        memory_path = home_path / "soul" / "MEMORY.md"
+        existing_memory = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
+        turns = store.get_turns(ep_id, limit=max(1, int(turn_limit)))
+        user_prompt = _build_user_prompt(ep_id, turns, existing_memory)
 
-    turns = store.get_turns(ep_id, limit=max(1, int(turn_limit)))
-    user_prompt = _build_user_prompt(ep_id, turns, existing_memory)
-
-    raw_output = engine.complete_json(_CONSOLIDATOR_SYSTEM_PROMPT, user_prompt)
-    parse_failed = False
-    if isinstance(raw_output, str):
-        try:
-            decoded = json.loads(raw_output)
-        except json.JSONDecodeError as exc:
-            parse_failed = True
-            logger.warning(
-                "Consolidator failed to parse JSON output for episode %s: %s (raw_len=%d)",
-                ep_id,
-                exc,
-                len(raw_output),
-            )
-            decoded = {}
-        if not parse_failed and not isinstance(decoded, dict):
-            parse_failed = True
-            logger.warning(
-                "Consolidator expected JSON object for episode %s, got %s",
-                ep_id,
-                type(decoded).__name__,
-            )
-            parsed: dict[str, Any] = {}
+        raw_output = engine.complete_json(_CONSOLIDATOR_SYSTEM_PROMPT, user_prompt)
+        parse_failed = False
+        if isinstance(raw_output, str):
+            try:
+                decoded = json.loads(raw_output)
+            except json.JSONDecodeError as exc:
+                parse_failed = True
+                logger.warning(
+                    "Consolidator failed to parse JSON output for episode %s: %s (raw_len=%d)",
+                    ep_id,
+                    exc,
+                    len(raw_output),
+                )
+                decoded = {}
+            if not parse_failed and not isinstance(decoded, dict):
+                parse_failed = True
+                logger.warning(
+                    "Consolidator expected JSON object for episode %s, got %s",
+                    ep_id,
+                    type(decoded).__name__,
+                )
+                parsed: dict[str, Any] = {}
+            else:
+                parsed = decoded if isinstance(decoded, dict) else {}
+        elif isinstance(raw_output, dict):
+            parsed = dict(raw_output)
         else:
-            parsed = decoded if isinstance(decoded, dict) else {}
-    elif isinstance(raw_output, dict):
-        parsed = dict(raw_output)
-    else:
-        parse_failed = True
-        logger.warning(
-            "Consolidator expected JSON string or dict for episode %s, got %s",
-            ep_id,
-            type(raw_output).__name__,
-        )
-        parsed = {}
+            parse_failed = True
+            logger.warning(
+                "Consolidator expected JSON string or dict for episode %s, got %s",
+                ep_id,
+                type(raw_output).__name__,
+            )
+            parsed = {}
 
-    now_iso = _utc_now_iso()
-    date_label = (date_str or "").strip() or datetime.now().strftime("%Y-%m-%d")
+        summary = str(parsed.get("summary") or "").strip() or _fallback_summary(turns)
+        if parse_failed:
+            return ConsolidationResult(ep_id, summary, [], [], journal_path, parse_failed=True)
+        now_iso = _utc_now_iso()
+        new_facts = _normalize_facts(parsed.get("new_facts"))
+        open_loops = _normalize_open_loops(parsed.get("open_loops"), default_trigger_at=now_iso)
+        for loop in open_loops:
+            loop["payload"].setdefault("source_episode", ep_id)
+        store.prepare_consolidation_run(ep_id, date_label, {
+            "date_label": date_label, "summary": summary, "new_facts": new_facts,
+            "open_loops": open_loops, "memory_entries": _normalize_memory_entries(parsed.get("memory_entries")),
+            "created_at": now_iso,
+        })
 
-    summary = str(parsed.get("summary") or "").strip()
-    if not summary:
-        summary = _fallback_summary(turns)
-
-    new_facts = _normalize_facts(parsed.get("new_facts"))
-    open_loops = _normalize_open_loops(parsed.get("open_loops"), default_trigger_at=now_iso)
-    memory_entries = _normalize_memory_entries(parsed.get("memory_entries"))
-
-    saved_facts: list[dict[str, Any]] = []
-    for fact in new_facts:
-        store.upsert_fact(
-            key=fact["key"],
-            value=fact["value"],
-            confidence=fact["confidence"],
-            source_episode=ep_id,
-        )
-        saved_facts.append(fact)
-
-    saved_loops: list[dict[str, Any]] = []
-    for loop in open_loops:
-        payload = dict(loop.get("payload") or {})
-        payload.setdefault("source_episode", ep_id)
-        store.add_schedule(
-            trigger_at=loop["trigger_at"],
-            label=loop["label"],
-            payload=payload,
-        )
-        saved_loops.append(
-            {
-                "label": loop["label"],
-                "trigger_at": loop["trigger_at"],
-                "payload": payload,
-            }
-        )
-
-    journal_path = _append_journal(
-        home_path=home_path,
-        episode_id=ep_id,
-        date_label=date_label,
-        summary=summary,
-        new_facts=saved_facts,
-        open_loops=saved_loops,
-    )
-
-    _update_memory_md(
-        home_path=home_path,
-        episode_id=ep_id,
-        date_label=date_label,
-        summary=summary,
-        new_facts=saved_facts,
-        memory_entries=memory_entries,
-    )
-
-    if close_episode and not parse_failed:
-        store.close_episode(ep_id, summary)
-    elif close_episode and parse_failed:
-        logger.warning(
-            "Skipping close_episode for %s because consolidator output failed to parse",
-            ep_id,
-        )
-
-    return ConsolidationResult(
-        episode_id=ep_id,
-        summary=summary,
-        new_facts=saved_facts,
-        open_loops=saved_loops,
-        journal_path=journal_path,
-        parse_failed=parse_failed,
-    )
+    with store.commit_consolidation_transaction(ep_id, close_episode=close_episode) as run:
+        date_label = _validate_date_label(run["date_label"])
+        if date_str is not None and date_str != date_label:
+            raise ValueError("date_str conflicts with prepared consolidation")
+        journal_path = _journal_path(home_path, date_label)
+        plan = json.loads(run["payload_json"])
+        result = ConsolidationResult(ep_id, plan["summary"], plan["new_facts"], plan["open_loops"], journal_path)
+        if not run["applied"]:
+            _append_journal(
+                home_path, ep_id, date_label, result.summary, result.new_facts, result.open_loops,
+                created_at=plan["created_at"],
+            )
+            _update_memory_md(home_path, ep_id, date_label, result.summary, result.new_facts, plan["memory_entries"])
+    return result
 
 
 def _build_compaction_user_prompt(

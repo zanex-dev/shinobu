@@ -3,17 +3,23 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from datetime import UTC, datetime, timedelta, timezone
 from http import HTTPStatus
 import json
+import os
 from pathlib import Path
+import sqlite3
 import tempfile
+import threading
 from types import SimpleNamespace
 from typing import Any
 import unittest
+from unittest.mock import Mock, patch
 
 from shinobu_core.cloud.telegram_bridge import TelegramBotBridge
 from shinobu_core.memory.consolidator import ConsolidationResult, consolidate_episode
+from shinobu_core.memory import consolidator
 from shinobu_core.memory.store import MemoryStore, _is_due
 from shinobu_core.server.daemon import _DaemonRequestHandler
 
@@ -192,6 +198,12 @@ class TestConsolidatorBadJsonSafety(unittest.TestCase):
                 )
                 ep = store.get_episode("ep-test-1")
                 assert ep is not None
+                if result.parse_failed:
+                    self.assertFalse(result.journal_path.exists())
+                    self.assertFalse((home / "soul").exists())
+                    self.assertIsNone(store.get_consolidation_run("ep-test-1"))
+                    self.assertEqual(store.list_facts(), [])
+                    self.assertEqual(store.list_schedules(include_done=True), [])
                 return result, ep
             finally:
                 close_fn = getattr(store, "close", None)
@@ -227,6 +239,180 @@ class TestConsolidatorBadJsonSafety(unittest.TestCase):
         self.assertFalse(result.parse_failed)
         self.assertIsNotNone(ep.get("closed_at"))
         self.assertEqual(ep.get("status"), "closed")
+
+
+class TestConsolidationRecovery(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.home = Path(self.tmp.name) / "home"
+        self.store = MemoryStore(self.home / "memory.db")
+        self.addCleanup(lambda: self.store.close())
+        self.store.create_or_get_active_episode("ep", "prefix")
+        self.engine = Mock(complete_json=Mock(return_value={
+            "summary": "recap", "new_facts": [{"key": "tea", "value": "oolong"}],
+            "open_loops": ["follow up", "follow up"], "memory_entries": ["keep tea"],
+        }))
+
+    def test_date_validation_and_direct_journal_bypass(self) -> None:
+        for value in ("../../escape", "/escape", "C:\\escape", "\\\\host\\share", " 2028-02-29",
+                      "2028-02-29 ", "2028-2-29", "2026-02-30", "２０２８-02-29", "", True, 1, object()):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                consolidate_episode(self.home, self.store, self.engine, "ep", date_str=value)
+            with self.subTest(direct=value), self.assertRaises(ValueError):
+                consolidator._append_journal(self.home, "ep", value, "recap", [], [])
+        self.engine.complete_json.assert_not_called()
+        self.assertEqual(sorted(p.name for p in self.home.iterdir()), ["memory.db", "memory.db-shm", "memory.db-wal"])
+        result = consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-02-29")
+        self.assertEqual(result.journal_path.name, "2028-02-29.md")
+
+    def test_external_journal_links_rejected_before_engine(self) -> None:
+        outside = Path(self.tmp.name) / "outside"
+        outside.mkdir()
+        journals = self.home / "journals"
+        if os.name == "nt":
+            import _winapi
+            _winapi.CreateJunction(str(outside), str(journals))
+        else:
+            journals.symlink_to(outside, target_is_directory=True)
+        for direct in (False, True):
+            with self.assertRaises(ValueError):
+                if direct:
+                    consolidator._append_journal(self.home, "ep", "2028-02-29", "recap", [], [])
+                else:
+                    consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-02-29")
+        if os.name == "nt":
+            journals.rmdir()
+        else:
+            journals.unlink()
+        journals.mkdir()
+        if os.name == "nt":
+            _winapi.CreateJunction(str(outside), str(journals / "2028-02-29.md"))
+        else:
+            (journals / "2028-02-29.md").symlink_to(outside / "escape.md")
+        for direct in (False, True):
+            with self.assertRaises(ValueError):
+                if direct:
+                    consolidator._append_journal(self.home, "ep", "2028-02-29", "recap", [], [])
+                else:
+                    consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-02-29")
+        self.engine.complete_json.assert_not_called()
+        self.assertEqual(list(outside.iterdir()), [])
+
+    def test_partial_failure_reopens_and_reuses_plan(self) -> None:
+        previous_facts = []
+        for failure in ("journal", "memory", "backup", "db"):
+            with self.subTest(failure=failure):
+                ep = f"ep-{failure}"
+                self.store.create_or_get_active_episode(ep, "prefix")
+                soul = self.home / "soul"
+                soul.mkdir(exist_ok=True)
+                memory = soul / "MEMORY.md"
+                if not memory.exists():
+                    memory.write_text("# User notes\nkeep manual text\n", encoding="utf-8")
+                original = memory.read_bytes()
+                atomic = consolidator._atomic_write_text
+                def write(path, text):
+                    if (failure == "journal" and path.parent.name == "journals") or (failure == "memory" and path == memory):
+                        raise OSError("injected write failure")
+                    atomic(path, text)
+                if failure == "db":
+                    self.store._conn.execute("CREATE TRIGGER fail_apply BEFORE UPDATE OF applied ON consolidation_runs BEGIN SELECT RAISE(ABORT, 'injected db failure'); END")
+                target = "_backup_memory_md" if failure == "backup" else "_atomic_write_text"
+                with patch.object(consolidator, target, side_effect=OSError("backup failed") if failure == "backup" else write):
+                    with self.assertRaises((OSError, sqlite3.IntegrityError)):
+                        consolidate_episode(self.home, self.store, self.engine, ep, date_str="2028-02-29")
+                if failure != "db":
+                    self.assertEqual(memory.read_bytes(), original)
+                self.assertEqual(self.store.list_facts(), previous_facts)
+                self.assertEqual(self.store.list_schedules(include_done=True), [])
+                self.assertEqual(self.store._conn.execute("SELECT count(*) FROM consolidation_schedules WHERE episode_id=?", (ep,)).fetchone()[0], 0)
+                self.assertEqual(self.store.get_episode(ep)["status"], "active")
+                run = self.store.get_consolidation_run(ep)
+                self.assertEqual(run["applied"], 0)
+                plan = json.loads(run["payload_json"])
+                if failure == "db":
+                    self.store._conn.execute("DROP TRIGGER fail_apply")
+                    self.store._conn.commit()
+                self.store.close()
+                self.store = MemoryStore(self.home / "memory.db")
+                calls = self.engine.complete_json.call_count
+                with patch.object(consolidator, "_utc_now_iso", side_effect=AssertionError("must reuse plan")):
+                    result = consolidate_episode(self.home, self.store, self.engine, ep)
+                self.assertEqual(self.engine.complete_json.call_count, calls)
+                self.assertEqual(result.journal_path, self.home / "journals" / "2028-02-29.md")
+                self.assertEqual(result.open_loops, plan["open_loops"])
+                self.assertEqual(self.store.get_episode(ep)["status"], "closed")
+                self.assertEqual(len(self.store.list_schedules(include_done=True)), 1)
+                for path in (memory, result.journal_path):
+                    self.assertEqual(path.read_text(encoding="utf-8").count(f"<!-- shinobu:episode:{ep}:start -->"), 1)
+                self.assertIn("keep manual text", memory.read_text(encoding="utf-8"))
+                self.store.delete_schedule(self.store.list_schedules(include_done=True)[0]["id"])
+                previous_facts = self.store.list_facts()
+
+    def test_concurrent_plans_and_document_appends_across_connections(self) -> None:
+        barrier = threading.Barrier(2)
+        def infer(*args):
+            barrier.wait(timeout=10)
+            return {"summary": threading.current_thread().name, "open_loops": ["reminder"]}
+        self.engine.complete_json.side_effect = infer
+        def run(ep):
+            with MemoryStore(self.home / "memory.db") as store:
+                return consolidate_episode(self.home, store, self.engine, ep, date_str="2028-02-29")
+        for episodes in (("ep", "ep"), ("left", "right")):
+            for ep in set(episodes):
+                self.store.create_or_get_active_episode(ep, "prefix")
+            with ThreadPoolExecutor(max_workers=2) as pool:
+                results = list(pool.map(run, episodes))
+            if episodes[0] == episodes[1]:
+                self.assertEqual(results[0], results[1])
+        for ep in ("ep", "left", "right"):
+            for path in (self.home / "journals" / "2028-02-29.md", self.home / "soul" / "MEMORY.md"):
+                self.assertEqual(path.read_text(encoding="utf-8").count(f"<!-- shinobu:episode:{ep}:start -->"), 1)
+        self.assertEqual(len(self.store.list_schedules(include_done=True)), 3)
+        self.assertEqual(len(list((self.home / "journals" / "_versions").glob("*.md"))), 2)
+
+    def test_exclusive_backups_and_atomic_replace_failure(self) -> None:
+        memory = self.home / "MEMORY.md"
+        memory.write_text("original", encoding="utf-8")
+        versions = self.home / "_versions"
+        original_open = Path.open
+        def race(path, *args, **kwargs):
+            if path.name == "MEMORY_v1.md" and args == ("xb",):
+                with original_open(path, "xb") as fh:
+                    fh.write(b"concurrent backup")
+                raise FileExistsError(path)
+            return original_open(path, *args, **kwargs)
+        with patch.object(Path, "open", race):
+            backup = consolidator._backup_memory_md(memory, versions)
+        self.assertEqual(backup.name, "MEMORY_v2.md")
+        self.assertEqual((versions / "MEMORY_v1.md").read_bytes(), b"concurrent backup")
+        self.assertEqual(backup.read_bytes(), b"original")
+        with patch.object(consolidator.os, "replace", side_effect=OSError("replace failed")):
+            with self.assertRaises(OSError):
+                consolidator._atomic_write_text(memory, "replacement")
+        self.assertEqual(memory.read_bytes(), b"original")
+        self.assertEqual(list(self.home.glob("*.tmp")), [])
+
+    def test_applied_retry_only_closes_and_never_revives_reminders(self) -> None:
+        result = consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-02-29", close_episode=False)
+        self.assertEqual(len(self.store.pop_due_schedules("2099-01-01T00:00:00Z")), 1)
+        memory = self.home / "soul" / "MEMORY.md"
+        before = (memory.read_bytes(), result.journal_path.read_bytes())
+        self.store.upsert_fact("tea", "updated manually")
+        with patch.object(consolidator, "_atomic_write_text", side_effect=AssertionError("must not rewrite")):
+            self.assertEqual(consolidate_episode(self.home, self.store, self.engine, "ep"), result)
+        self.assertEqual(self.store.get_episode("ep")["status"], "closed")
+        self.assertEqual(self.store.list_facts()[0]["value"], "updated manually")
+        self.assertEqual(self.store.pop_due_schedules("2099-01-01T00:00:00Z"), [])
+        self.store.delete_schedule(self.store.list_schedules(include_done=True)[0]["id"])
+        consolidate_episode(self.home, self.store, self.engine, "ep")
+        self.assertEqual(self.store.list_schedules(include_done=True), [])
+        self.assertEqual(self.store._conn.execute("SELECT count(*) FROM consolidation_schedules").fetchone()[0], 1)
+        self.assertEqual((memory.read_bytes(), result.journal_path.read_bytes()), before)
+        self.engine.complete_json.assert_called_once()
+        with self.assertRaises(ValueError):
+            consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-03-01")
 
 
 if __name__ == "__main__":

@@ -28,6 +28,32 @@ class TestMemoryStoreAndTools(unittest.TestCase):
         self.assertTrue(self.db_path.exists())
         self.assertEqual(self.store.journal_mode, "wal")
 
+    def test_legacy_database_upgrade_preserves_data_and_fts(self) -> None:
+        from contextlib import closing
+        from shinobu_core.memory.consolidator import consolidate_episode
+        from unittest.mock import Mock
+
+        self.store.create_or_get_active_episode("legacy", "prefix")
+        self.store.append_turn("legacy", "user", "legacy transcript marker")
+        fact = self.store.upsert_fact("legacy", "legacy searchable marker")
+        schedule = self.store.add_schedule("2099-01-01T00:00:00Z", "legacy reminder")
+        self.store.close()
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("DROP TABLE consolidation_runs")
+            conn.execute("DROP TABLE consolidation_schedules")
+            schema = conn.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+        self.store = MemoryStore(self.db_path)
+        current = self.store._conn.execute("SELECT name, sql FROM sqlite_master ORDER BY name").fetchall()
+        self.assertEqual([tuple(row) for row in current if "consolidation_" not in row[0]], schema)
+        self.assertEqual(self.store.list_facts(), [fact])
+        self.assertEqual(self.store.list_schedules()[0]["id"], schedule)
+        self.assertEqual(len(self.store.search("searchable", limit=10)), 1)
+        self.assertEqual(len(self.store.search("transcript", limit=10)), 1)
+        consolidate_episode(self.db_path.parent, self.store, Mock(complete_json=Mock(return_value={"summary": "upgraded"})), "legacy")
+        self.assertEqual(self.store.get_episode("legacy")["status"], "closed")
+        self.assertEqual(self.store.list_facts(), [fact])
+        self.assertEqual(self.store.list_schedules()[0]["id"], schedule)
+
     def test_episode_prefix_immutability_and_closing(self) -> None:
         self.assertEqual(self.store.latest_closed_summary(), "")
 
@@ -513,6 +539,10 @@ class TestMemoryCompaction(unittest.TestCase):
             assert ep_row is not None
             self.assertEqual(ep_row["status"], "active")
             self.assertIsNone(ep_row.get("closed_at"))
+            self.assertFalse(res.journal_path.exists())
+            self.assertFalse((self.home / "soul").exists())
+            self.assertEqual(self.store.list_schedules(include_done=True), [])
+            self.assertEqual(self.store._conn.execute("SELECT count(*) FROM consolidation_runs").fetchone()[0], 0)
 
         self.assertEqual(self.store.list_facts(limit=50), [])
 

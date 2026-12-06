@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import hashlib
 import json
 import re
@@ -10,7 +11,7 @@ import sqlite3
 import threading
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any
+from typing import Any, Iterator
 
 # Characters that carry special syntax meaning in FTS5 MATCH queries or can
 # disrupt trigram phrase parsing; queries containing these degrade safely to LIKE.
@@ -104,6 +105,23 @@ CREATE TABLE IF NOT EXISTS timemap (
 
 CREATE INDEX IF NOT EXISTS idx_timemap_due ON timemap(done, trigger_at);
 CREATE INDEX IF NOT EXISTS idx_episodes_status_closed ON episodes(status, closed_at);
+
+CREATE TABLE IF NOT EXISTS consolidation_runs (
+    episode_id TEXT PRIMARY KEY,
+    date_label TEXT NOT NULL,
+    payload_json TEXT NOT NULL,
+    applied INTEGER NOT NULL DEFAULT 0,
+    created_at TEXT NOT NULL,
+    applied_at TEXT
+);
+
+CREATE TABLE IF NOT EXISTS consolidation_schedules (
+    episode_id TEXT NOT NULL,
+    label TEXT NOT NULL,
+    trigger_at TEXT NOT NULL,
+    schedule_id INTEGER,
+    PRIMARY KEY (episode_id, label, trigger_at)
+);
 """
 
 
@@ -186,6 +204,72 @@ class MemoryStore:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+    def get_consolidation_run(self, episode_id: str) -> dict[str, Any] | None:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM consolidation_runs WHERE episode_id = ?", (episode_id,)
+            ).fetchone()
+            return dict(row) if row is not None else None
+
+    def prepare_consolidation_run(
+        self, episode_id: str, date_label: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        with self._lock, self._conn:
+            self._conn.execute(
+                "INSERT INTO consolidation_runs (episode_id, date_label, payload_json, created_at) "
+                "VALUES (?, ?, ?, ?) ON CONFLICT(episode_id) DO NOTHING",
+                (episode_id, date_label, json.dumps(payload, ensure_ascii=False), payload["created_at"]),
+            )
+            run = self.get_consolidation_run(episode_id)
+            assert run is not None
+            return run
+
+    @contextmanager
+    def commit_consolidation_transaction(
+        self, episode_id: str, *, close_episode: bool = True
+    ) -> Iterator[dict[str, Any]]:
+        """Serialize document updates and atomically apply the prepared plan after they succeed."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            run = self.get_consolidation_run(episode_id)
+            if run is None or self.get_episode(episode_id) is None:
+                raise KeyError(f"Consolidation run or episode not found: {episode_id}")
+            yield run
+            plan = json.loads(run["payload_json"])
+            now = _utc_now_iso()
+            if not run["applied"]:
+                for fact in plan["new_facts"]:
+                    self._conn.execute(
+                        "INSERT INTO facts (key, value, confidence, source_episode, updated_at) "
+                        "VALUES (?, ?, ?, ?, ?) ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, confidence=excluded.confidence, "
+                        "source_episode=excluded.source_episode, updated_at=excluded.updated_at",
+                        (fact["key"], fact["value"], fact["confidence"], episode_id, now),
+                    )
+                for loop in plan["open_loops"]:
+                    key = (episode_id, loop["label"], loop["trigger_at"])
+                    if self._conn.execute(
+                        "SELECT 1 FROM consolidation_schedules WHERE episode_id=? AND label=? AND trigger_at=?", key
+                    ).fetchone() is not None:
+                        continue
+                    cur = self._conn.execute(
+                        "INSERT INTO timemap (label, trigger_at, payload_json) VALUES (?, ?, ?)",
+                        (loop["label"], loop["trigger_at"], json.dumps(loop["payload"], ensure_ascii=False)),
+                    )
+                    self._conn.execute(
+                        "INSERT INTO consolidation_schedules (episode_id, label, trigger_at, schedule_id) "
+                        "VALUES (?, ?, ?, ?)", (*key, cur.lastrowid),
+                    )
+            if close_episode:
+                self._conn.execute(
+                    "UPDATE episodes SET status='closed', summary=?, closed_at=? WHERE id=? AND status!='closed'",
+                    (plan["summary"], now, episode_id),
+                )
+            if not run["applied"]:
+                self._conn.execute(
+                    "UPDATE consolidation_runs SET applied=1, applied_at=? WHERE episode_id=?", (now, episode_id)
+                )
 
     # ------------------------------------------------------------------
     # Episodes (immutable L0 prefix per active episode)
