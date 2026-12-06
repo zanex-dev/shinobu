@@ -171,7 +171,7 @@ class HeartbeatLoop:
                 item_payload = item.get("payload")
                 if not isinstance(item_payload, dict):
                     item_payload = {}
-                text = str(item_payload.get("text") or item.get("label") or "")
+                text = str(item_payload.get("text") or item_payload.get("message") or item.get("label") or "")
                 events.append(
                     Event(
                         kind=EventKind.BUBBLE,

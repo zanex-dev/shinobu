@@ -1,6 +1,6 @@
 # Optional container image for MCP registries/sandboxes (Glama, Smithery, Docker MCP).
 # Local installs require zero Docker or third-party packages: pip install -e . --no-deps
-FROM python:3.12-slim
+FROM python:3.15-slim
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \

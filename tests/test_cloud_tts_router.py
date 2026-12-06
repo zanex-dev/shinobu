@@ -71,6 +71,76 @@ class _StubHttpServer:
 
 
 class TestTtsRouter(unittest.TestCase):
+    def test_build_daemon_gcp_credentials_are_required_and_lazy(self) -> None:
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from shinobu_core.core.kernel import ShinobuKernel
+        from shinobu_core.server.cli import build_daemon
+
+        cases = [({}, False), ({"SHINOBU_GCP_TTS_API_KEY": " test-key "}, True),
+                 ({"SHINOBU_GCP_TTS_BEARER_TOKEN": " test-bearer "}, True),
+                 ({"SHINOBU_GCP_TTS_API_KEY": " ", "SHINOBU_GCP_TTS_BEARER_TOKEN": " "}, False)]
+        cases += [({"SHINOBU_GCP_TTS_USE_METADATA": value}, value.strip().lower() in ("1", "true", "yes", "on"))
+                  for value in ("1", " TrUe ", "YES", "on", "0", "false", "no", "off", "invalid")]
+        for config, expected in cases:
+            with self.subTest(config=config), tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {
+                "SHINOBU_DISABLE_PLUGINS": "1", "SHINOBU_GCP_TTS_VOICE": "cmn-CN-Chirp3-HD-Aoede", **config,
+            }, clear=True), patch("urllib.request.urlopen") as network:
+                daemon, store = build_daemon(ShinobuKernel(home=Path(home)), engine_name="mock", port=0)
+                try:
+                    self.assertEqual(daemon.tts_router._has_gcp_backend(), expected)
+                    self.assertEqual(daemon.tts_router._gcp_api_key, config.get("SHINOBU_GCP_TTS_API_KEY", "").strip())
+                    if config.get("SHINOBU_GCP_TTS_BEARER_TOKEN", "").strip():
+                        provider = daemon.tts_router._gcp_token_provider
+                        self.assertEqual(provider(), "test-bearer")
+                        del os.environ["SHINOBU_GCP_TTS_BEARER_TOKEN"]
+                        self.assertEqual(provider(), "")
+                    network.assert_not_called()
+                finally:
+                    daemon.stop()
+                    store.close()
+
+    def test_build_daemon_bearer_priority_and_metadata_token_refresh(self) -> None:
+        import os
+        from pathlib import Path
+        import tempfile
+        from unittest.mock import patch
+        from shinobu_core.core.kernel import ShinobuKernel
+        from shinobu_core.server.cli import build_daemon
+
+        with tempfile.TemporaryDirectory() as home, patch.dict(os.environ, {
+            "SHINOBU_DISABLE_PLUGINS": "1", "SHINOBU_GCP_TTS_USE_METADATA": "1",
+            "SHINOBU_GCP_TTS_BEARER_TOKEN": " explicit-bearer ",
+        }, clear=True), patch("urllib.request.urlopen") as network:
+            daemon, store = build_daemon(ShinobuKernel(home=Path(home)), engine_name="mock", port=0)
+            try:
+                provider = daemon.tts_router._gcp_token_provider
+                self.assertIsNotNone(provider)
+                network.assert_not_called()
+                self.assertEqual(provider(), "explicit-bearer")
+                network.assert_not_called()
+                os.environ["SHINOBU_GCP_TTS_BEARER_TOKEN"] = " "
+                for token in ("metadata-first", "metadata-refreshed"):
+                    network.return_value.__enter__.return_value.read.return_value = json.dumps({"access_token": token}).encode()
+                    self.assertEqual(provider(), token)
+                request = network.call_args.args[0]
+                self.assertEqual(request.full_url, "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token")
+                self.assertEqual(request.get_header("Metadata-flavor"), "Google")
+                self.assertGreater(network.call_args.kwargs["timeout"], 0)
+                self.assertEqual(network.call_count, 2)
+                for token in (None, 123, " "):
+                    network.return_value.__enter__.return_value.read.return_value = json.dumps({"access_token": token}).encode()
+                    with self.assertRaises(ValueError):
+                        provider()
+                network.side_effect = TimeoutError("metadata offline")
+                with self.assertRaises(TimeoutError):
+                    provider()
+            finally:
+                daemon.stop()
+                store.close()
+
     def test_prefers_online_colab_gpu_worker_end_to_end(self) -> None:
         expected_audio = b"OggS-fake-gpu-opus-bytes"
 

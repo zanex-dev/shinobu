@@ -195,6 +195,17 @@ class AvatarInstallerTest(unittest.TestCase):
             err_payload = json.loads(buf_err.getvalue())
             self.assertFalse(err_payload["ok"])
 
+    def test_docker_python_satisfies_package_minimum(self) -> None:
+        import re
+        import tomllib
+
+        project = tomllib.loads((REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8"))
+        minimum = re.search(r">=\s*(\d+)\.(\d+)", project["project"]["requires-python"])
+        image = re.search(r"^FROM python:(\d+)\.(\d+)", (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8"), re.M)
+        self.assertIsNotNone(minimum)
+        self.assertIsNotNone(image)
+        self.assertGreaterEqual(tuple(map(int, image.groups())), tuple(map(int, minimum.groups())))
+
     def test_github_actions_ci_workflow_present_and_valid(self) -> None:
         ci_path = REPO_ROOT / ".github" / "workflows" / "ci.yml"
         self.assertTrue(ci_path.is_file(), f"Missing CI workflow: {ci_path}")

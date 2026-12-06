@@ -323,6 +323,46 @@ class IntelDigestTests(unittest.TestCase):
         self.detail(1, ai_topic_gist="Recovered", post_stream={"posts": []})
         self.assertIn("Recovered", self.run_digest()["text"])
 
+    def test_forum_tail_failure_and_partial_response_retry_unseen_posts(self):
+        self.run_digest()
+        self.forum(topic(1, "Official update", tags=["announcement"], posts=100))
+        self.detail(1, post_stream={"posts": [{"post_number": 1}]})
+        tail = f"{FORUM}/t/1/100.json"
+        for response, seen, failed in (
+            (TimeoutError("offline"), 1, True),
+            ({"post_stream": {"posts": [None]}}, 1, True),
+            ({"post_stream": {"posts": [{"post_number": True}, {"post_number": "100"}]}}, 1, False),
+            ({"post_stream": {"posts": [{"post_number": 70}]}}, 70, False),
+            ({"post_stream": {"posts": [{"post_number": 100, "user_id": 21,
+                                        "flair_name": "GoOgLe", "raw": "Recovered reply"}]}}, 100, False),
+        ):
+            with self.subTest(seen=seen, response=response):
+                self.responses[tail] = response
+                self.calls.clear()
+                result = self.run_digest()
+                self.assertIn((tail, 8.0), self.calls)
+                self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["forum"]["official"]["1"], seen)
+                self.assertEqual(tail in result["errors"], failed)
+                if seen == 100:
+                    self.assertIn("Recovered reply", result["text"])
+        self.assertFalse(self.run_digest()["has_updates"])
+
+    def test_forum_tail_is_merged_once_and_preserves_gist(self):
+        self.forum(topic(1, "Official update", tags=["announcement"], posts=100))
+        opening = {"post_number": 1, "user_id": 21, "admin": True, "raw": "Opening"}
+        self.detail(1, ai_topic_gist="First-page gist", post_stream={"posts": [opening]})
+        tail = f"{FORUM}/t/1/100.json"
+        self.responses[tail] = {"post_stream": {"posts": [
+            opening, {"post_number": 100, "user_id": 21, "admin": True, "raw": "Latest reply"},
+        ]}}
+        result = self.run_digest()
+        entry, = result["sections"]["official_forum"]
+        self.assertEqual(entry["gist"], "First-page gist")
+        self.assertEqual([reply["post_number"] for reply in entry["replies"]], [1, 100])
+        self.assertIn("Latest reply", result["text"])
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["forum"]["official"]["1"], 100)
+        self.assertEqual(self.calls.count((tail, 8.0)), 1)
+
     def test_community_filters_weak_topics_and_labels_resonance_and_heat(self):
         self.run_digest()
         weak = topic(1, "Credits draining")

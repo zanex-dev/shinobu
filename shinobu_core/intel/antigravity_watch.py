@@ -327,6 +327,19 @@ class AntigravityIntelWatcher:
             if detail is None:
                 continue
             posts, gist = detail
+            seen = {_number(post.get("post_number")) for post in posts}
+            max_seen = max(seen, default=0)
+            if highest > max_seen:
+                tail = self._read_source(f"{entry['url']}/{highest}.json", _topic_detail, errors)
+                if tail is not None:
+                    tail_posts, tail_gist = tail
+                    for post in tail_posts:
+                        number = _number(post.get("post_number"))
+                        if number not in seen:
+                            posts.append(post)
+                            seen.add(number)
+                    max_seen = max(seen, default=0)
+                    gist = tail_gist or gist
             replies = []
             for post in posts:
                 number = _number(post.get("post_number"))
@@ -338,7 +351,7 @@ class AntigravityIntelWatcher:
                         replies.append({"post_number": number, "text": reply})
             entry.update({"gist": gist, "replies": replies})
             sections["official_forum"].append(entry)
-            official[str(topic["id"])] = max(previous, highest, *(_number(post.get("post_number")) for post in posts))
+            official[str(topic["id"])] = max(previous, max_seen)
 
         recent_ids = {topic["id"] for topic in signals if _recent(topic, now)}
         for topic in signals:

@@ -237,7 +237,7 @@ class TestMemoryStoreAndTools(unittest.TestCase):
         self.assertTrue(rem_delay["trigger_at"].endswith("Z"))
         self.assertEqual(
             rem_delay["payload"],
-            {"message": "喝水休息", "source": "timemap", "created_by": "tool"},
+            {"text": "喝水休息", "message": "喝水休息", "source": "timemap", "created_by": "tool"},
         )
 
         rem_iso = json.loads(
@@ -251,7 +251,7 @@ class TestMemoryStoreAndTools(unittest.TestCase):
         self.assertEqual(rem_iso["trigger_at"], "2026-12-01T09:00:00Z")
         self.assertEqual(
             rem_iso["payload"],
-            {"message": "记得带上季度复盘材料", "source": "timemap", "created_by": "tool"},
+            {"text": "记得带上季度复盘材料", "message": "记得带上季度复盘材料", "source": "timemap", "created_by": "tool"},
         )
 
         # Validation errors on schedule_reminder
@@ -293,6 +293,42 @@ class TestMemoryStoreAndTools(unittest.TestCase):
         set_mood_no_cb = {t.name: t for t in tools_no_cb}["set_mood"]
         res_no_cb = json.loads(set_mood_no_cb.handler(mood="calm"))
         self.assertEqual(res_no_cb["mood"], "calm")
+
+    def test_reminder_body_reaches_heartbeat_bubble_once(self) -> None:
+        from shinobu_core.runtime.heartbeat import HeartbeatLoop
+        from shinobu_core.runtime.state_machine import PetStateMachine
+
+        schedule = next(t for t in build_memory_tools(self.store, "ep-reminder") if t.name == "schedule_reminder")
+        reminder = json.loads(schedule.handler(
+            label="周会", trigger_at="2026-12-01T09:00:00Z", message="  带上季度复盘材料  ",
+        ))
+        published = []
+        heartbeat = HeartbeatLoop(self.store, PetStateMachine(), publish=published.append)
+        events = heartbeat.tick_once("2026-12-01T09:01:00Z")
+        self.assertEqual([event.kind for event in events], ["bubble"])
+        self.assertEqual([event.payload["text"] for event in events], ["带上季度复盘材料"])
+        self.assertEqual(events[0].payload["schedule_id"], reminder["id"])
+        self.assertEqual(events[0].payload["data"]["text"], "带上季度复盘材料")
+        self.assertEqual(events[0].payload["data"]["message"], "带上季度复盘材料")
+        self.assertEqual(published, events)
+        self.assertEqual(heartbeat.tick_once("2026-12-01T09:02:00Z"), [])
+
+    def test_heartbeat_legacy_body_and_canonical_precedence(self) -> None:
+        from shinobu_core.runtime.heartbeat import HeartbeatLoop
+        from shinobu_core.runtime.state_machine import PetStateMachine
+
+        heartbeat = HeartbeatLoop(self.store, PetStateMachine())
+        for payload, expected in (
+            ({"message": "旧库详细正文"}, "旧库详细正文"),
+            ({"text": "规范正文", "message": "旧正文"}, "规范正文"),
+            ({"text": None, "message": "旧正文"}, "旧正文"),
+            ({"text": "", "message": None}, "标签"),
+            (["invalid payload"], "标签"),
+        ):
+            with self.subTest(payload=payload):
+                self.store.add_schedule("2026-12-01T09:00:00Z", "标签", payload)
+                events = heartbeat.tick_once("2026-12-01T09:01:00Z")
+                self.assertEqual([event.payload["text"] for event in events], [expected])
 
 
 class TestMemoryCompaction(unittest.TestCase):

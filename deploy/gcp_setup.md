@@ -99,6 +99,11 @@ SHINOBU_MODEL=<YOUR_FLAGSHIP_MODEL_NAME>
 
 # 按需语音合成兜底（Colab GPU 未开机时自动降级至 GCP Chirp 3: HD 或兼容网关）
 SHINOBU_GCP_TTS_VOICE=cmn-CN-Chirp3-HD-Aoede
+# 启用 GCP 须配置 API key，或使用已授权 Cloud TTS 的 GCE 服务账号 metadata 鉴权（二选一）
+# SHINOBU_GCP_TTS_API_KEY=<YOUR_GCP_TTS_API_KEY>
+# SHINOBU_GCP_TTS_USE_METADATA=1
+# 也可提供短期令牌 SHINOBU_GCP_TTS_BEARER_TOKEN；调用时优先于 metadata
+# 仅设置 voice 而未配置凭据不会启用 GCP 兜底；metadata 令牌仅在合成时获取
 # SHINOBU_TTS_FALLBACK_URL=<OPTIONAL_TTS_GATEWAY_URL>
 # SHINOBU_TTS_FALLBACK_API_KEY=<OPTIONAL_TTS_GATEWAY_KEY>
 
@@ -132,18 +137,18 @@ ExecStart=/opt/shinobu/.venv/bin/shinobu --home /var/lib/shinobu/home telegram
 
 ## 第 5 步：Telegram BotFather 禁入群四锁配置
 
-为彻底杜绝群聊泄漏、转发污染与媒体误入模型上下文，请在 `@BotFather` 完成硬锁定：
+为将访问限定为主人私聊并阻止群聊泄漏与转发污染，请在 `@BotFather` 完成硬锁定：
 
 1. 发送 `/newbot` 创建专属 Bot，拿到 `<YOUR_TELEGRAM_BOT_TOKEN>`。
 2. 发送 `/setjoingroups` -> 选择你的 Bot -> **`Disable`**（物理禁止任何人把 Bot 拉进群聊）。
 3. 发送 `/setprivacy` -> 选择你的 Bot -> **`Enable`**。
 4. 私聊你的 Bot 发送任意文本，读取个人私聊 `chat.id` 填入 `SHINOBU_TELEGRAM_CHAT_ID`。
 
-代码层 `TelegramBotBridge` 同时强制执行 **四重物理隔离锁**：
+代码层 `TelegramBotBridge` 执行以下隔离与媒体策略（v1.4.0）：
 1. **仅私聊**：非 `private` 会话一律静默丢弃；
 2. **单人白名单**：非 `SHINOBU_TELEGRAM_CHAT_ID` 一律静默丢弃；
 3. **禁转发**：包含 `forward_*` 字段的消息一律拦截，绝不入模；
-4. **零媒体盲区盾**：包含图片/视频/动图/贴纸/文件/视频笔记的消息一律拦截，**永不调用 `getFile` 下载**。
+4. **可切换媒体护盾**：默认允许白名单主人私聊直发的图片、贴纸、语音、音视频与文档，经大小限制及受控 `getFile` 下载后送入对话；转发仍拦截。`/media off` 拦截媒体与文件并禁用 `getFile`，`/media on` 恢复接收，`/media` 查询当前状态。
 
 日常内置指令：
 - `/status`：查看云端状态、活跃引擎与待审批数；

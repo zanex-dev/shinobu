@@ -98,8 +98,10 @@ def build_memory_tools(
             resolved_trigger = _validate_iso_timestamp(trigger_at)
 
         msg_clean = str(message or "").strip()
+        body = msg_clean or label_clean
         payload = {
-            "message": msg_clean or label_clean,
+            "text": body,
+            "message": body,
             "source": "timemap",
             "created_by": "tool",
         }

@@ -528,11 +528,31 @@ def build_daemon(
             tts_fallback_url = os.environ.get("SHINOBU_TTS_FALLBACK_URL", "").strip()
             tts_fallback_key = os.environ.get("SHINOBU_TTS_FALLBACK_API_KEY", "").strip()
             gcp_voice = os.environ.get("SHINOBU_GCP_TTS_VOICE", "").strip() or "cmn-CN-Chirp3-HD-Aoede"
+            gcp_api_key = os.environ.get("SHINOBU_GCP_TTS_API_KEY", "").strip()
+            gcp_use_metadata = os.environ.get("SHINOBU_GCP_TTS_USE_METADATA", "").strip().lower() in ("1", "true", "yes", "on")
+            gcp_token_provider = None
+            if os.environ.get("SHINOBU_GCP_TTS_BEARER_TOKEN", "").strip() or gcp_use_metadata:
+                def gcp_token_provider() -> str:
+                    token = os.environ.get("SHINOBU_GCP_TTS_BEARER_TOKEN", "").strip()
+                    if token or not gcp_use_metadata:
+                        return token
+                    request = urllib.request.Request(
+                        "http://metadata.google.internal/computeMetadata/v1/instance/service-accounts/default/token",
+                        headers={"Metadata-Flavor": "Google"},
+                    )
+                    with urllib.request.urlopen(request, timeout=5.0) as response:
+                        token = json.load(response)["access_token"]
+                    if not isinstance(token, str) or not token.strip():
+                        raise ValueError("invalid GCE metadata access_token")
+                    return token.strip()
+
             tts = TtsRouter(
                 registry,
                 fallback_url=tts_fallback_url,
                 fallback_api_key=tts_fallback_key,
                 gcp_voice=gcp_voice,
+                gcp_api_key=gcp_api_key,
+                gcp_token_provider=gcp_token_provider,
             )
 
         raw_sandbox = cloud_sandbox_dir
