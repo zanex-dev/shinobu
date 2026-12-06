@@ -1256,6 +1256,44 @@ class TestDaemonOpenAICompatAndBubble(unittest.TestCase):
             ev_kinds = [k for k, _ in ev_events]
             self.assertIn("done", ev_kinds)
 
+    def test_api_bubble_task_fields_and_validation(self) -> None:
+        with DaemonServer(self.orchestrator, self.state_machine, home=self.home) as daemon:
+            subscription = daemon.broker.subscribe()
+            try:
+                fields = {
+                    "source": "task", "label": "  build  ",
+                    "schedule_id": "  task_42  ", "respect_quiet": False,
+                }
+                status, result = _http_json(
+                    f"{daemon.url}/api/bubble", method="POST", token=daemon.token,
+                    body={"text": "任务完成", **fields, "unexpected": "ignored"},
+                )
+                self.assertEqual(status, 200)
+                expected = {"text": "任务完成", **fields}
+                self.assertEqual(result["event"]["payload"], expected)
+                self.assertEqual(subscription.get(timeout=1).payload, expected)
+                status, result = _http_json(
+                    f"{daemon.url}/api/bubble", method="POST", token=daemon.token,
+                    body={"text": "外部消息"},
+                )
+                self.assertEqual(status, 200)
+                self.assertEqual(result["event"]["payload"]["source"], "external")
+                for key, value in (
+                    ("source", "presence"), ("source", None), ("source", ["task"]),
+                    ("label", 1), ("schedule_id", None), ("respect_quiet", "false"),
+                    ("respect_quiet", 0),
+                ):
+                    with self.subTest(key=key, value=value):
+                        status, result = _http_json(
+                            f"{daemon.url}/api/bubble", method="POST", token=daemon.token,
+                            body={"text": "消息", "mood": "happy", key: value},
+                        )
+                        self.assertEqual(status, 400)
+                        self.assertEqual(result, {"error": f"invalid_{key}"})
+                self.assertEqual(self.engine.call_count, 0)
+            finally:
+                daemon.broker.unsubscribe(subscription)
+
     def test_api_bubble_auth_validation_mood_and_sse_broadcast(self) -> None:
         with DaemonServer(
             self.orchestrator,
@@ -2860,6 +2898,95 @@ class TestDaemonChatAttachments(unittest.TestCase):
                     )
                     self.assertEqual(c_empty, 400)
                     self.assertEqual(r_empty, {"error": "text_required"})
+                finally:
+                    daemon.stop()
+            finally:
+                store.close()
+
+
+class TestDaemonParallelBranchingAndCancel(unittest.TestCase):
+    def test_busy_chat_spawns_ephemeral_branch_and_api_cancel_stops_it(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError, TurnChunk, TurnRequest
+
+        class _BranchTestEngine:
+            name = "branch_test"
+
+            def __init__(self) -> None:
+                self.slow_started = threading.Event()
+                self.seen: list[tuple[str, bool]] = []
+
+            def stream_turn(self, req: TurnRequest):
+                self.seen.append((req.user_text, bool(req.ephemeral)))
+                if req.user_text.startswith("quick"):
+                    yield TurnChunk(delta="quick-ok")
+                    yield TurnChunk(delta="", done=True)
+                    return
+                self.slow_started.set()
+                for _ in range(150):
+                    if req.cancel_event is not None and req.cancel_event.is_set():
+                        raise TurnCancelledError("stopped by api")
+                    time.sleep(0.02)
+                yield TurnChunk(delta="slow-ok")
+                yield TurnChunk(delta="", done=True)
+
+            def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
+                return {}
+
+            def cancel_active_turns(self) -> int:
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                eng = _BranchTestEngine()
+                orch = Orchestrator(home=home, store=store, engine=eng)
+                daemon = DaemonServer(orchestrator=orch, state_machine=PetStateMachine(), port=0)
+                daemon.start()
+                try:
+                    slow_res: list[tuple[int, dict[str, Any]]] = []
+
+                    def _run_slow() -> None:
+                        slow_res.append(
+                            _http_json(
+                                f"{daemon.url}/chat",
+                                method="POST",
+                                token=daemon.token,
+                                body={"text": "slow-main", "stream": False},
+                            )
+                        )
+
+                    t_slow = threading.Thread(target=_run_slow, daemon=True)
+                    t_slow.start()
+                    self.assertTrue(eng.slow_started.wait(timeout=3.0))
+
+                    # While slow-main holds chat_lock, quick-branch runs immediately with ephemeral=True
+                    c_quick, r_quick = _http_json(
+                        f"{daemon.url}/chat",
+                        method="POST",
+                        token=daemon.token,
+                        body={"text": "quick-branch", "stream": False},
+                    )
+                    self.assertEqual(c_quick, 200)
+                    self.assertEqual(r_quick["text"], "quick-ok")
+                    self.assertIn(("quick-branch", True), eng.seen)
+
+                    # Cancel slow-main via POST /api/chat/cancel
+                    c_cancel, r_cancel = _http_json(
+                        f"{daemon.url}/api/chat/cancel",
+                        method="POST",
+                        token=daemon.token,
+                        body={},
+                    )
+                    self.assertEqual(c_cancel, 200)
+                    self.assertTrue(r_cancel["ok"])
+                    self.assertGreaterEqual(r_cancel["cancelled"], 1)
+
+                    t_slow.join(timeout=3.0)
+                    self.assertFalse(t_slow.is_alive())
+                    self.assertEqual(len(slow_res), 1)
+                    self.assertEqual(slow_res[0][0], 200)
+                    self.assertTrue(slow_res[0][1].get("cancelled"))
                 finally:
                     daemon.stop()
             finally:

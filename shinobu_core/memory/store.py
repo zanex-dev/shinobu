@@ -305,6 +305,33 @@ class MemoryStore:
             assert cur.lastrowid is not None
             return int(cur.lastrowid)
 
+    def append_turn_batch(
+        self,
+        episode_id: str,
+        turns: Sequence[tuple[str, str]],
+    ) -> list[int]:
+        """Atomically append a sequence of `(role, content)` turns in a single transaction."""
+        normalized: list[tuple[str, str]] = []
+        for role, content in turns:
+            role_clean = str(role or "").strip()
+            if not role_clean:
+                raise ValueError("turn role must be a non-empty string")
+            normalized.append((role_clean, str(content)))
+        if not normalized:
+            return []
+        created_at = _utc_now_iso()
+        ids: list[int] = []
+        with self._lock, self._conn:
+            for role_clean, content in normalized:
+                cur = self._conn.execute(
+                    "INSERT INTO turns (episode_id, role, content, created_at) "
+                    "VALUES (?, ?, ?, ?)",
+                    (episode_id, role_clean, content, created_at),
+                )
+                assert cur.lastrowid is not None
+                ids.append(int(cur.lastrowid))
+        return ids
+
     def get_turns(self, episode_id: str, limit: int = 50) -> list[dict[str, Any]]:
         if limit <= 0:
             return []

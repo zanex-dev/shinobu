@@ -14,7 +14,7 @@ import urllib.error
 import urllib.request
 from typing import Any, Callable, Iterator, Sequence
 
-from shinobu_core.protocol.engine import ToolSpec, TurnChunk, TurnRequest
+from shinobu_core.protocol.engine import ToolSpec, TurnCancelledError, TurnChunk, TurnRequest
 
 logger = logging.getLogger(__name__)
 
@@ -772,79 +772,123 @@ class OpenAICompatEngine:
         if clear_turn_effort:
             payload.pop("reasoning_effort", None)
 
+        cancel_event = getattr(req, "cancel_event", None)
+        if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+            raise TurnCancelledError("OpenAICompatEngine turn cancelled before request")
+
+        active_lock = getattr(self, "_active_responses_lock", None)
+        if active_lock is None:
+            active_lock = threading.Lock()
+            self._active_responses_lock = active_lock
+            self._active_responses: set[Any] = set()
+
         with self._open_request(payload, stream=True) as resp:
-            content_type = (resp.headers.get("Content-Type") or "").lower()
-            if "application/json" in content_type and "text/event-stream" not in content_type:
-                raw_body = resp.read().decode("utf-8", errors="replace")
-                yield from self._parse_non_stream_payload(json.loads(raw_body))
-                return
+            with active_lock:
+                self._active_responses.add(resp)
+            try:
+                content_type = (resp.headers.get("Content-Type") or "").lower()
+                if "application/json" in content_type and "text/event-stream" not in content_type:
+                    if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                        raise TurnCancelledError("OpenAICompatEngine turn cancelled")
+                    raw_body = resp.read().decode("utf-8", errors="replace")
+                    yield from self._parse_non_stream_payload(json.loads(raw_body))
+                    return
 
-            tool_buffers: dict[int, dict[str, Any]] = {}
-            final_usage: dict[str, Any] | None = None
+                tool_buffers: dict[int, dict[str, Any]] = {}
+                final_usage: dict[str, Any] | None = None
 
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line or line.startswith(":") or not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    break
+                for raw_line in resp:
+                    if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                        try:
+                            resp.close()
+                        except Exception:
+                            pass
+                        raise TurnCancelledError("OpenAICompatEngine turn cancelled")
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line or line.startswith(":") or not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str:
+                        continue
+                    if data_str == "[DONE]":
+                        break
 
-                event = json.loads(data_str)
-                if isinstance(event.get("usage"), dict):
-                    final_usage = event["usage"]
+                    event = json.loads(data_str)
+                    if isinstance(event.get("usage"), dict):
+                        final_usage = event["usage"]
 
-                choices = event.get("choices") or []
-                if not choices:
-                    continue
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
 
-                delta = choices[0].get("delta") or {}
-                content = delta.get("content")
-                if content:
-                    yield TurnChunk(delta=str(content))
+                    delta = choices[0].get("delta") or {}
+                    content = delta.get("content")
+                    if content:
+                        yield TurnChunk(delta=str(content))
 
-                for tc in delta.get("tool_calls") or ():
-                    idx = tc.get("index")
-                    if not isinstance(idx, int):
-                        idx = len(tool_buffers)
-                    buf = tool_buffers.setdefault(
-                        idx,
-                        {"id": "", "name": "", "arguments_parts": [], "extra_content": None},
-                    )
-                    if tc.get("id"):
-                        buf["id"] = str(tc["id"])
-                    fn = tc.get("function") or {}
-                    if fn.get("name"):
-                        buf["name"] += str(fn["name"])
-                    elif tc.get("name") and not buf["name"]:
-                        buf["name"] = str(tc["name"])
-                    if "arguments" in fn and fn["arguments"] is not None:
-                        buf["arguments_parts"].append(str(fn["arguments"]))
-                    elif "arguments" in tc and tc["arguments"] is not None:
-                        buf["arguments_parts"].append(str(tc["arguments"]))
-                    extra_content = tc.get("extra_content")
-                    if isinstance(extra_content, dict) and extra_content:
-                        existing = buf.get("extra_content")
-                        if isinstance(existing, dict):
-                            merged = copy.deepcopy(existing)
-                            for k, v in extra_content.items():
-                                if isinstance(v, dict) and isinstance(merged.get(k), dict):
-                                    merged[k].update(copy.deepcopy(v))
-                                else:
-                                    merged[k] = copy.deepcopy(v)
-                            buf["extra_content"] = merged
-                        else:
-                            buf["extra_content"] = copy.deepcopy(extra_content)
+                    for tc in delta.get("tool_calls") or ():
+                        idx = tc.get("index")
+                        if not isinstance(idx, int):
+                            idx = len(tool_buffers)
+                        buf = tool_buffers.setdefault(
+                            idx,
+                            {"id": "", "name": "", "arguments_parts": [], "extra_content": None},
+                        )
+                        if tc.get("id"):
+                            buf["id"] = str(tc["id"])
+                        fn = tc.get("function") or {}
+                        if fn.get("name"):
+                            buf["name"] += str(fn["name"])
+                        elif tc.get("name") and not buf["name"]:
+                            buf["name"] = str(tc["name"])
+                        if "arguments" in fn and fn["arguments"] is not None:
+                            buf["arguments_parts"].append(str(fn["arguments"]))
+                        elif "arguments" in tc and tc["arguments"] is not None:
+                            buf["arguments_parts"].append(str(tc["arguments"]))
+                        extra_content = tc.get("extra_content")
+                        if isinstance(extra_content, dict) and extra_content:
+                            existing = buf.get("extra_content")
+                            if isinstance(existing, dict):
+                                merged = copy.deepcopy(existing)
+                                for k, v in extra_content.items():
+                                    if isinstance(v, dict) and isinstance(merged.get(k), dict):
+                                        merged[k].update(copy.deepcopy(v))
+                                    else:
+                                        merged[k] = copy.deepcopy(v)
+                                buf["extra_content"] = merged
+                            else:
+                                buf["extra_content"] = copy.deepcopy(extra_content)
 
-            final_tool_calls = _finalize_tool_buffers(tool_buffers)
-            yield TurnChunk(
-                delta="",
-                tool_calls=final_tool_calls,
-                usage=final_usage,
-                done=True,
-            )
+                if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
+                    raise TurnCancelledError("OpenAICompatEngine turn cancelled")
+
+                final_tool_calls = _finalize_tool_buffers(tool_buffers)
+                yield TurnChunk(
+                    delta="",
+                    tool_calls=final_tool_calls,
+                    usage=final_usage,
+                    done=True,
+                )
+            finally:
+                with active_lock:
+                    self._active_responses.discard(resp)
+
+    def cancel_active_turns(self) -> int:
+        """Close all active streaming HTTP responses and return the number cancelled."""
+        active_lock = getattr(self, "_active_responses_lock", None)
+        if active_lock is None:
+            return 0
+        with active_lock:
+            resps = list(getattr(self, "_active_responses", ()))
+            self._active_responses.clear()
+        count = 0
+        for resp in resps:
+            try:
+                resp.close()
+                count += 1
+            except Exception:
+                pass
+        return count
 
     def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
         messages: list[dict[str, Any]] = []

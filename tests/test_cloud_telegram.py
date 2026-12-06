@@ -965,7 +965,11 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
                         for r in self.server.requests
                         if r["method"] == "sendMessage"
                     ]
-                if "approved:deploy-check" in sent_texts:
+                    # 工作线程回复和轮询线程更新审批面板可并发完成，需等待两者。
+                    approval_edit_seen = any(
+                        r["method"] == "editMessageText" for r in self.server.requests
+                    )
+                if "approved:deploy-check" in sent_texts and approval_edit_seen:
                     final_reply_seen = True
                     break
                 time.sleep(0.02)
@@ -1668,7 +1672,7 @@ class TestTelegramIsolatedBridge(unittest.TestCase):
         registered = [c["command"] for c in set_cmds[0]["json"]["commands"]]
         self.assertEqual(
             registered,
-            ["session", "new", "sleep", "brain", "think", "status", "voice", "media", "nodes", "remind", "help"],
+            ["stop", "session", "new", "sleep", "brain", "think", "status", "voice", "media", "nodes", "remind", "intel", "help"],
         )
 
         # /remind command behavior: list, <N>m, <N>h, HH:MM (same day & next day), ISO, invalid & disabled
@@ -1994,6 +1998,35 @@ class TestTelegramProactiveRelay(unittest.TestCase):
             }
         )
         self.assertEqual(r_new_sid, {"sent": True, "reason": "ok"})
+
+    def test_proactive_task_quiet_override_prefixes_and_schedule_dedup(self) -> None:
+        from datetime import datetime, timedelta, timezone
+
+        clock = [datetime(2026, 11, 23, 2, 30, tzinfo=timezone(timedelta(hours=8))).timestamp()]
+        bridge = self._make_bridge(clock_holder=clock, proactive_cooldown_sec=0)
+        event = {"kind": "bubble", "payload": {
+            "source": "task", "text": "任务完成", "schedule_id": "task_1",
+        }}
+        self.assertEqual(bridge.push_proactive_event(event), {"sent": True, "reason": "ok"})
+        self.assertEqual(self.server.requests[-1]["json"]["text"], "📋 任务完成")
+        clock[0] += 600
+        self.assertEqual(bridge.push_proactive_event(event), {
+            "sent": False, "reason": "duplicate_schedule",
+        })
+        for prefix in ("📋", "✅", "⚠️", "❌"):
+            with self.subTest(prefix=prefix):
+                text = f"{prefix} 任务状态"
+                result = bridge.push_proactive_event({"kind": "bubble", "payload": {
+                    "source": "task", "text": text,
+                }})
+                self.assertTrue(result["sent"])
+                self.assertEqual(self.server.requests[-1]["json"]["text"], text)
+        event["payload"].update(schedule_id="task_quiet", respect_quiet=True)
+        self.assertEqual(bridge.push_proactive_event(event), {
+            "sent": False, "reason": "quiet_hours",
+        })
+        event["payload"]["respect_quiet"] = False
+        self.assertTrue(bridge.push_proactive_event(event)["sent"])
 
     def test_proactive_send_failure_rolls_back_dedup_and_cooldown(self) -> None:
         from datetime import datetime, timedelta, timezone
@@ -2532,6 +2565,105 @@ class TestTelegramMediaPardonAndSwitch(unittest.TestCase):
         self.assertIsNone(ns_default.allow_media)
         self.assertTrue(ns_allow.allow_media)
         self.assertFalse(ns_no.allow_media)
+
+
+class TestTelegramParallelPoolAndStopCommand(unittest.TestCase):
+    def test_parallel_workers_quote_reply_and_stop_interrupt(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        srv = _MockTelegramServer()
+        srv.start()
+        try:
+            slow_started = threading.Event()
+            slow_cancel = threading.Event()
+            cancel_calls: list[int] = []
+
+            def _on_chat(text: str) -> str:
+                if text == "slow-1":
+                    slow_started.set()
+                    for _ in range(100):
+                        if slow_cancel.is_set():
+                            raise TurnCancelledError("cancelled")
+                        time.sleep(0.02)
+                    return "slow-done"
+                return f"reply:{text}"
+
+            def _on_cancel() -> dict[str, Any]:
+                cancel_calls.append(1)
+                slow_cancel.set()
+                return {"ok": True, "cancelled": 1}
+
+            bridge = TelegramBotBridge(
+                srv.expected_token,
+                10001,
+                on_chat=_on_chat,
+                on_approval_decision=lambda *a, **k: {},
+                on_status=lambda: {},
+                on_nodes=lambda: {},
+                on_cancel=_on_cancel,
+                max_chat_workers=3,
+                api_base=srv.base_url,
+                ack_before_execute=True,
+                ack_delay_sec=0.0,
+                progress_heartbeat_sec=0.0,
+            )
+            try:
+                # 1. Enqueue slow-1 (msg 101) and fast-2 (msg 102) concurrently
+                bridge.handle_update(
+                    {"message": {"message_id": 101, "chat": {"id": 10001, "type": "private"}, "text": "slow-1"}},
+                    async_chat=True,
+                )
+                self.assertTrue(slow_started.wait(timeout=3.0))
+                bridge.handle_update(
+                    {"message": {"message_id": 102, "chat": {"id": 10001, "type": "private"}, "text": "fast-2"}},
+                    async_chat=True,
+                )
+
+                # Wait for fast-2 to reply while slow-1 is still running
+                deadline = time.monotonic() + 3.0
+                fast_sent = None
+                while time.monotonic() < deadline:
+                    with srv.lock:
+                        for r in srv.requests:
+                            if r["method"] == "sendMessage" and r["json"] and r["json"].get("text") == "reply:fast-2":
+                                fast_sent = r["json"]
+                                break
+                    if fast_sent is not None:
+                        break
+                    time.sleep(0.03)
+                self.assertIsNotNone(fast_sent)
+                assert fast_sent is not None
+                self.assertEqual(fast_sent.get("reply_to_message_id"), 102)
+                self.assertTrue(fast_sent.get("allow_sending_without_reply"))
+
+                # 2. Send /stop with new prompt -> cancels slow-1 and immediately runs new prompt
+                stop_res = bridge.handle_update(
+                    {"message": {"message_id": 103, "chat": {"id": 10001, "type": "private"}, "text": "/stop fresh-3"}},
+                    async_chat=True,
+                )
+                self.assertEqual(stop_res["action"], "command_stop_restart")
+                self.assertGreaterEqual(len(cancel_calls), 1)
+
+                # Wait for fresh-3 reply and slow-1 ack edited to cancelled notice
+                deadline2 = time.monotonic() + 3.0
+                saw_fresh = False
+                saw_edited_stop = False
+                while time.monotonic() < deadline2:
+                    with srv.lock:
+                        for r in srv.requests:
+                            if r["method"] == "sendMessage" and r["json"] and r["json"].get("text") == "reply:fresh-3":
+                                saw_fresh = True
+                            if r["method"] == "editMessageText" and r["json"] and "思考已被手动截断" in str(r["json"].get("text", "")):
+                                saw_edited_stop = True
+                    if saw_fresh and saw_edited_stop:
+                        break
+                    time.sleep(0.03)
+                self.assertTrue(saw_fresh)
+                self.assertTrue(saw_edited_stop)
+            finally:
+                bridge.stop()
+        finally:
+            srv.close()
 
 
 if __name__ == "__main__":

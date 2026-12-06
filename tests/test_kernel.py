@@ -70,6 +70,7 @@ class TestProtocolContracts(unittest.TestCase):
             "tool_call",
             "error",
             "done",
+            "cancelled",
         }
         self.assertEqual(VALID_EVENT_KINDS, expected)
 
@@ -79,6 +80,10 @@ class TestProtocolContracts(unittest.TestCase):
         rebuilt = Event.from_dict(ev.to_dict())
         self.assertEqual(rebuilt, ev)
         self.assertIn('"kind":"bubble"', ev.to_json())
+
+        cancelled = Event(EventKind.CANCELLED, {"reason": "user"}, 1700000000.5, "ep-42")
+        self.assertTrue(cancelled.is_standard_kind)
+        self.assertEqual(Event.from_dict(cancelled.to_dict()), cancelled)
 
         ev_default = Event("done", {}, 1.0)
         self.assertEqual(ev_default.episode_id, "")

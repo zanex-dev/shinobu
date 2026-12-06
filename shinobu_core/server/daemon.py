@@ -502,6 +502,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._handle_api_engine()
             return
 
+        if path == "/api/intel":
+            self._handle_api_intel()
+            return
+
         if path == "/api/workers":
             self._handle_api_workers_list(query)
             return
@@ -530,6 +534,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._handle_chat()
             return
 
+        if path == "/api/chat/cancel":
+            self._handle_api_chat_cancel()
+            return
+
         if path == "/v1/chat/completions":
             self._handle_v1_chat_completions()
             return
@@ -556,6 +564,10 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
 
         if path == "/api/state":
             self._handle_api_state_update()
+            return
+
+        if path == "/api/intel/digest":
+            self._handle_api_intel_digest()
             return
 
         if path == "/api/bubble":
@@ -980,27 +992,42 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         stream = body.get("stream", True)
         if not isinstance(stream, bool):
             stream = True
+        allow_parallel = bool(body.get("allow_parallel", True))
 
         self._ctx.state_machine.touch()
 
         if not stream:
+            from shinobu_core.protocol.engine import TurnCancelledError
+
             events_out: list[dict[str, Any]] = []
             final_text = ""
             episode_id = self._ctx.orchestrator.active_episode_id or ""
+            acquired = self._ctx.chat_lock.acquire(blocking=not allow_parallel)
+            ephemeral = not acquired
             try:
-                with self._ctx.chat_lock:
-                    turn_iter = (
-                        self._ctx.orchestrator.send_message(text_str, attachments=attachments)
-                        if attachments
-                        else self._ctx.orchestrator.send_message(text_str)
-                    )
-                    for ev in turn_iter:
-                        self._ctx.publish_event(ev)
-                        events_out.append(ev.to_dict())
-                        if ev.episode_id:
-                            episode_id = ev.episode_id
-                        if ev.kind == "done" and isinstance(ev.payload, dict):
-                            final_text = str(ev.payload.get("text", ""))
+                turn_iter = self._ctx.orchestrator.send_message(
+                    text_str,
+                    attachments=attachments,
+                    ephemeral=ephemeral,
+                )
+                for ev in turn_iter:
+                    self._ctx.publish_event(ev)
+                    events_out.append(ev.to_dict())
+                    if ev.episode_id:
+                        episode_id = ev.episode_id
+                    if ev.kind == "done" and isinstance(ev.payload, dict):
+                        final_text = str(ev.payload.get("text", ""))
+            except TurnCancelledError:
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "episode_id": episode_id,
+                        "text": "",
+                        "cancelled": True,
+                        "events": events_out,
+                    },
+                )
+                return
             except Exception as exc:
                 logging.getLogger(__name__).exception("Chat request failed: %s", exc)
                 self._send_json(
@@ -1008,6 +1035,9 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                     {"error": "chat_failed", "detail": str(exc)},
                 )
                 return
+            finally:
+                if acquired:
+                    self._ctx.chat_lock.release()
             self._send_json(
                 HTTPStatus.OK,
                 {
@@ -1030,22 +1060,39 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         stop_event = threading.Event()
 
         def _chat_worker() -> None:
+            from shinobu_core.protocol.engine import TurnCancelledError
+
+            acquired = self._ctx.chat_lock.acquire(blocking=not allow_parallel)
+            ephemeral = not acquired
+            episode_id = self._ctx.orchestrator.active_episode_id or ""
             try:
-                with self._ctx.chat_lock:
-                    turn_iter = (
-                        self._ctx.orchestrator.send_message(text_str, attachments=attachments)
-                        if attachments
-                        else self._ctx.orchestrator.send_message(text_str)
+                turn_iter = self._ctx.orchestrator.send_message(
+                    text_str,
+                    attachments=attachments,
+                    ephemeral=ephemeral,
+                    cancel_event=stop_event,
+                )
+                for ev in turn_iter:
+                    if stop_event.is_set():
+                        break
+                    if ev.episode_id:
+                        episode_id = ev.episode_id
+                    self._ctx.publish_event(ev)
+                    ev_queue.put(ev)
+            except TurnCancelledError:
+                ev_queue.put(
+                    Event(
+                        kind="cancelled",
+                        payload={"cancelled": True},
+                        episode_id=episode_id,
                     )
-                    for ev in turn_iter:
-                        if stop_event.is_set():
-                            break
-                        self._ctx.publish_event(ev)
-                        ev_queue.put(ev)
+                )
             except Exception as exc:
                 logging.getLogger(__name__).exception("Chat request failed: %s", exc)
                 ev_queue.put(Event(kind="error", payload={"error": str(exc)}))
             finally:
+                if acquired:
+                    self._ctx.chat_lock.release()
                 ev_queue.put(None)
 
         worker = threading.Thread(target=_chat_worker, daemon=True)
@@ -1069,6 +1116,11 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             return
         finally:
             stop_event.set()
+
+    def _handle_api_chat_cancel(self) -> None:
+        cancel_fn = getattr(self._ctx.orchestrator, "cancel_active_turns", None)
+        cancelled = int(cancel_fn() or 0) if callable(cancel_fn) else 0
+        self._send_json(HTTPStatus.OK, {"ok": True, "cancelled": cancelled})
 
     def _handle_v1_models(self) -> None:
         self._send_json(
@@ -1869,6 +1921,38 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
         snap["episode_id"] = self._ctx.orchestrator.active_episode_id
         self._send_json(HTTPStatus.OK, snap)
 
+    def _handle_api_intel(self) -> None:
+        sensor = self._ctx.intel_sensor
+        if sensor is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "intel_unavailable"})
+            return
+        self._send_json(HTTPStatus.OK, sensor.snapshot())
+
+    def _handle_api_intel_digest(self) -> None:
+        body = self._read_json_body(allow_empty=True)
+        if body is None:
+            return
+        for key in ("full", "push"):
+            if key in body and not isinstance(body[key], bool):
+                self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_{key}"})
+                return
+        sensor = self._ctx.intel_sensor
+        if sensor is None:
+            self._send_json(HTTPStatus.SERVICE_UNAVAILABLE, {"error": "intel_unavailable"})
+            return
+        full = body.get("full", False)
+        try:
+            result = sensor.run_digest(mark_seen=not full, ignore_watermark=full)
+        except Exception:
+            self._send_json(HTTPStatus.INTERNAL_SERVER_ERROR, {"error": "intel_digest_failed"})
+            return
+        text = result.get("text", "")
+        if body.get("push", False) and text:
+            self._ctx.publish_event(Event(kind="bubble", payload={
+                "source": "briefing", "label": "dev_intel_manual", "text": text,
+            }))
+        self._send_json(HTTPStatus.OK, result)
+
     def _handle_api_bubble(self) -> None:
         body = self._read_json_body(allow_empty=False)
         if body is None:
@@ -1879,6 +1963,20 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             self._send_json(HTTPStatus.BAD_REQUEST, {"error": "text_required"})
             return
         text_clean = raw_text.strip()
+
+        source = body.get("source", "external")
+        if source not in ("external", "task"):
+            self._send_json(HTTPStatus.BAD_REQUEST, {"error": "invalid_source"})
+            return
+        optional_fields: dict[str, Any] = {}
+        for key, expected_type in (
+            ("label", str), ("schedule_id", str), ("respect_quiet", bool),
+        ):
+            if key in body:
+                if not isinstance(body[key], expected_type):
+                    self._send_json(HTTPStatus.BAD_REQUEST, {"error": f"invalid_{key}"})
+                    return
+                optional_fields[key] = body[key]
 
         raw_mood = body.get("mood")
         mood_clean: str | None = None
@@ -1916,7 +2014,8 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
 
         payload: dict[str, Any] = {
             "text": text_clean,
-            "source": "external",
+            "source": source,
+            **optional_fields,
         }
         if mood_clean is not None:
             payload["mood"] = mood_clean
@@ -2406,6 +2505,7 @@ class DaemonServer:
         worker_registry: WorkerRegistry | None = None,
         approval_gate: ApprovalGate | None = None,
         tts_router: TtsRouter | None = None,
+        intel_sensor: Any = None,
     ) -> None:
         if host != LOOPBACK_HOST:
             raise ValueError(
@@ -2426,6 +2526,7 @@ class DaemonServer:
         self.orchestrator: Orchestrator = orchestrator
         self.state_machine: PetStateMachine = state_machine
         self.heartbeat: HeartbeatLoop | None = heartbeat
+        self.intel_sensor: Any = intel_sensor
         self.host: str = LOOPBACK_HOST
         self._requested_port: int = port_int
         self._bound_port: int | None = None

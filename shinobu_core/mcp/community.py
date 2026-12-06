@@ -443,6 +443,7 @@ def register_shinobu_onto_agy(
             errors="replace",
             timeout=max(1.0, float(timeout_sec)),
             check=False,
+            **({"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))} if os.name == "nt" else {}),
         )
     except subprocess.TimeoutExpired as exc:
         return {

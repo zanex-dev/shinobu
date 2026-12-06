@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -399,6 +400,7 @@ class CloudSandboxTerminal:
                 errors="replace",
                 timeout=eff_timeout,
                 check=False,
+                **({"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))} if os.name == "nt" else {}),
             )
         except subprocess.TimeoutExpired as exc:
             raw_out = exc.stdout if isinstance(exc.stdout, str) else (exc.stdout or b"").decode("utf-8", errors="replace")

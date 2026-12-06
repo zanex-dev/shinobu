@@ -16,6 +16,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import threading
 import time
 from typing import Any, Callable, Iterator, Sequence
 import uuid
@@ -25,7 +26,37 @@ from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.memory.consolidator import ConsolidationResult, consolidate_episode
 from shinobu_core.memory.store import MemoryStore
 from shinobu_core.memory.tools import build_memory_tools
-from shinobu_core.protocol.engine import EngineAdapter, MediaAttachment, ToolSpec, TurnRequest
+from shinobu_core.protocol.engine import (
+    EngineAdapter,
+    MediaAttachment,
+    ToolSpec,
+    TurnCancelledError,
+    TurnRequest,
+)
+
+
+class _CombinedCancelEvent:
+    """Read-only view that is set when either local or external cancel event is set."""
+
+    __slots__ = ("_local", "_external")
+
+    def __init__(self, local: threading.Event, external: Any = None) -> None:
+        self._local = local
+        self._external = external
+
+    def is_set(self) -> bool:
+        if self._local.is_set():
+            return True
+        ext = self._external
+        if ext is None:
+            return False
+        fn = getattr(ext, "is_set", None)
+        if callable(fn):
+            try:
+                return bool(fn())
+            except Exception:
+                return False
+        return bool(ext)
 from shinobu_core.protocol.events import Event
 from shinobu_core.runtime.classifier import EFFORT_RANK, ratchet_effort
 from shinobu_core.soul.loader import ensure_soul_files, load_soul
@@ -411,6 +442,9 @@ class Orchestrator:
 
         self._freezer: PrefixFreezer = PrefixFreezer()
         self._active_prefix: FrozenPrefix | None = None
+        self._meta_lock = threading.Lock()
+        self._in_flight_turns: int = 0
+        self._active_cancels: set[threading.Event] = set()
         self._state: str = "idle"
         self._mood: str = "calm"
 
@@ -697,15 +731,33 @@ class Orchestrator:
         return event
 
     def _transition_state(self, new_state: str, episode_id: str) -> Event | None:
-        if self._state == new_state:
-            return None
-        prev = self._state
-        self._state = new_state
+        with self._meta_lock:
+            if self._state == new_state:
+                return None
+            prev = self._state
+            self._state = new_state
         return self._make_event(
             "state_changed",
             {"from": prev, "to": new_state},
             episode_id,
         )
+
+    def cancel_active_turns(self) -> int:
+        """Signal all in-flight turns to cancel and forward cancellation to the engine."""
+        with self._meta_lock:
+            events = list(self._active_cancels)
+        cancelled = 0
+        for ev in events:
+            if not ev.is_set():
+                ev.set()
+                cancelled += 1
+        engine_cancel = getattr(self.engine, "cancel_active_turns", None)
+        if callable(engine_cancel):
+            try:
+                cancelled = max(cancelled, int(engine_cancel() or 0))
+            except Exception:
+                pass
+        return cancelled
 
     def _collect_superseded_builtin_tools(self) -> set[str]:
         superseded: set[str] = set()
@@ -930,6 +982,8 @@ class Orchestrator:
         user_text: str = "",
         *,
         attachments: Sequence[MediaAttachment] = (),
+        ephemeral: bool = False,
+        cancel_event: Any = None,
     ) -> Iterator[Event]:
         """
         Send a user message in the active episode and yield streaming `Event`s.
@@ -971,9 +1025,15 @@ class Orchestrator:
             if row["role"] != "tool"
         ]
 
-        # Persist incoming user turn immediately (append-only, compact attachment summaries only).
-        self.store.append_turn(ep_id, "user", stored_user_text)
+        # Buffer all turns for this exchange and commit atomically on completion.
+        pending_turns: list[tuple[str, str]] = [("user", stored_user_text)]
         self._touch_activity(ep_id)
+
+        local_cancel = threading.Event()
+        combined_cancel = _CombinedCancelEvent(local_cancel, cancel_event)
+        with self._meta_lock:
+            self._in_flight_turns += 1
+            self._active_cancels.add(local_cancel)
 
         superseded = self._collect_superseded_builtin_tools()
         recall_block = (
@@ -1008,11 +1068,16 @@ class Orchestrator:
         state_reset = False
 
         try:
+            if combined_cancel.is_set():
+                raise TurnCancelledError("turn cancelled before start")
+
             ev = self._transition_state("thinking", ep_id)
             if ev is not None:
                 yield ev
 
             for round_idx in range(self.max_tool_rounds + 1):
+                if combined_cancel.is_set():
+                    raise TurnCancelledError("turn cancelled")
                 if round_idx == 0:
                     effective_effort = self._resolve_turn_effort(text, working_history)
                 req_user_text = initial_user_text if round_idx == 0 else ""
@@ -1025,12 +1090,16 @@ class Orchestrator:
                     tools=tools,
                     reasoning_effort=effective_effort,
                     attachments=req_attachments,
+                    ephemeral=bool(ephemeral),
+                    cancel_event=combined_cancel,
                 )
 
                 round_text_parts: list[str] = []
                 round_tool_calls: list[dict[str, Any]] = []
 
                 for chunk in self.engine.stream_turn(req):
+                    if combined_cancel.is_set():
+                        raise TurnCancelledError("turn cancelled")
                     if chunk.delta:
                         speaking_ev = self._transition_state("speaking", ep_id)
                         if speaking_ev is not None:
@@ -1082,6 +1151,8 @@ class Orchestrator:
                     yield tool_state_ev
 
                 for call in normalized_calls:
+                    if combined_cancel.is_set():
+                        raise TurnCancelledError("turn cancelled during tool execution")
                     call_id = str(call["id"])
                     tool_name = str(call.get("name") or "").strip()
                     raw_args = call.get("arguments", {})
@@ -1116,7 +1187,7 @@ class Orchestrator:
                                 ensure_ascii=False,
                             )
 
-                    # Append-only trailing role="tool" message in SQLite & working history.
+                    # Buffer trailing role="tool" message for atomic commit on completion.
                     tool_record = json.dumps(
                         {
                             "tool_call_id": call_id,
@@ -1126,7 +1197,7 @@ class Orchestrator:
                         },
                         ensure_ascii=False,
                     )
-                    self.store.append_turn(ep_id, "tool", tool_record)
+                    pending_turns.append(("tool", tool_record))
                     working_history.append(
                         {
                             "role": "tool",
@@ -1154,15 +1225,24 @@ class Orchestrator:
                     while mood_queue:
                         yield mood_queue.pop(0)
 
+            if combined_cancel.is_set():
+                raise TurnCancelledError("turn cancelled before commit")
+
             final_text = "".join(assistant_parts)
             if final_text:
-                self.store.append_turn(ep_id, "assistant", final_text)
+                pending_turns.append(("assistant", final_text))
+            self.store.append_turn_batch(ep_id, pending_turns)
             self._touch_activity(ep_id)
 
-            idle_ev = self._transition_state("idle", ep_id)
-            state_reset = True
-            if idle_ev is not None:
-                yield idle_ev
+            with self._meta_lock:
+                should_idle = self._in_flight_turns <= 1
+            if should_idle:
+                idle_ev = self._transition_state("idle", ep_id)
+                state_reset = True
+                if idle_ev is not None:
+                    yield idle_ev
+            else:
+                state_reset = True
 
             yield self._make_event(
                 "done",
@@ -1176,15 +1256,26 @@ class Orchestrator:
                 },
                 ep_id,
             )
+        except TurnCancelledError:
+            raise
         except Exception as exc:
             yield self._make_event("error", {"error": str(exc)}, ep_id)
-            idle_ev = self._transition_state("idle", ep_id)
-            state_reset = True
-            if idle_ev is not None:
-                yield idle_ev
+            with self._meta_lock:
+                should_idle = self._in_flight_turns <= 1
+            if should_idle:
+                idle_ev = self._transition_state("idle", ep_id)
+                state_reset = True
+                if idle_ev is not None:
+                    yield idle_ev
+            else:
+                state_reset = True
             raise
         finally:
-            if not state_reset and self._state != "idle":
+            with self._meta_lock:
+                self._active_cancels.discard(local_cancel)
+                self._in_flight_turns = max(0, self._in_flight_turns - 1)
+                remaining = self._in_flight_turns
+            if remaining == 0 and not state_reset and self._state != "idle":
                 self._transition_state("idle", ep_id)
                 self._touch_activity(ep_id)
 

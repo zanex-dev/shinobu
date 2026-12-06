@@ -1591,5 +1591,81 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
             list(orch.send_message("   "))
 
 
+class TestOrchestratorParallelBatchAndCancel(unittest.TestCase):
+    def test_atomic_batch_commit_and_cancel_leaves_no_orphan_user_turn(self) -> None:
+        import threading
+        import time
+        from shinobu_core.protocol.engine import TurnCancelledError, TurnChunk
+
+        class _SlowCancellableEngine:
+            name = "slow_cancellable"
+
+            def __init__(self) -> None:
+                self.started = threading.Event()
+                self.cancel_calls = 0
+
+            def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
+                if req.user_text.startswith("fast"):
+                    yield TurnChunk(delta="fast-reply")
+                    yield TurnChunk(delta="", done=True)
+                    return
+                self.started.set()
+                for _ in range(100):
+                    if req.cancel_event is not None and req.cancel_event.is_set():
+                        raise TurnCancelledError("cancelled")
+                    time.sleep(0.02)
+                yield TurnChunk(delta="late-reply")
+                yield TurnChunk(delta="", done=True)
+
+            def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
+                return {}
+
+            def cancel_active_turns(self) -> int:
+                self.cancel_calls += 1
+                return 1
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                eng = _SlowCancellableEngine()
+                orch = Orchestrator(home=home, store=store, engine=eng)
+                ep = orch.ensure_episode()
+
+                errs: list[Exception] = []
+
+                def _run_slow() -> None:
+                    try:
+                        list(orch.send_message("slow-question"))
+                    except Exception as exc:
+                        errs.append(exc)
+
+                t_slow = threading.Thread(target=_run_slow, daemon=True)
+                t_slow.start()
+                self.assertTrue(eng.started.wait(timeout=2.0))
+
+                # Concurrent ephemeral turn finishes while slow is in-flight
+                fast_events = list(orch.send_message("fast-question", ephemeral=True))
+                self.assertTrue(any(e.kind == "done" for e in fast_events))
+
+                # Cancel slow turn
+                cancelled = orch.cancel_active_turns()
+                t_slow.join(timeout=3.0)
+                self.assertFalse(t_slow.is_alive())
+                self.assertGreaterEqual(cancelled, 1)
+                self.assertEqual(len(errs), 1)
+                self.assertIsInstance(errs[0], TurnCancelledError)
+                self.assertEqual(orch.state, "idle")
+
+                # Only fast-question + fast-reply should be in SQLite, no orphan slow-question!
+                turns = store.get_turns(ep.episode_id)
+                self.assertEqual([(t["role"], t["content"]) for t in turns], [
+                    ("user", "fast-question"),
+                    ("assistant", "fast-reply"),
+                ])
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -24,7 +24,12 @@ import urllib.request
 
 from shinobu_core.cloud.approval import CommandTier, classify_command
 from shinobu_core.engines.openai_compat import normalize_reasoning_effort
-from shinobu_core.protocol.engine import EngineAdapter, TurnChunk, TurnRequest
+from shinobu_core.protocol.engine import (
+    EngineAdapter,
+    TurnCancelledError,
+    TurnChunk,
+    TurnRequest,
+)
 
 _LOOPBACK_HOSTNAMES: frozenset[str] = frozenset({"localhost", "127.0.0.1", "::1"})
 _NO_PROXY_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -489,14 +494,21 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
             except Exception:
                 unsub = None
 
+        cancel_event = threading.Event()
+        req.cancel_event = cancel_event
+        with self._node._lock:
+            self._node._active_cancel_events.add(cancel_event)
+
         def _worker() -> None:
             try:
                 for chunk in self._node.local_engine.stream_turn(req):  # type: ignore[union-attr]
-                    if stop_flag.is_set():
+                    if stop_flag.is_set() or cancel_event.is_set():
                         break
                     if isinstance(chunk, TurnChunk):
                         q.put(("chunk", chunk))
                 q.put(("end", None))
+            except TurnCancelledError:
+                q.put(("cancelled", None))
             except Exception as exc:
                 q.put(("error", exc))
             finally:
@@ -531,6 +543,18 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
                     if event["done"]:
                         saw_done = True
                     self._write_sse_event(event)
+                elif kind == "cancelled":
+                    self._write_sse_event(
+                        {
+                            "delta": "",
+                            "tool_calls": [],
+                            "usage": None,
+                            "done": True,
+                            "cancelled": True,
+                        }
+                    )
+                    saw_done = True
+                    break
                 elif kind == "error":
                     self._write_sse_event(
                         {
@@ -548,9 +572,12 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
                     break
         except (BrokenPipeError, ConnectionResetError):
             stop_flag.set()
+            cancel_event.set()
             return
         finally:
             stop_flag.set()
+            with self._node._lock:
+                self._node._active_cancel_events.discard(cancel_event)
             if callable(unsub):
                 try:
                     unsub()
@@ -580,6 +607,10 @@ class _EdgeNodeRequestHandler(BaseHTTPRequestHandler):
                 self._handle_turn_sse(body)
                 return
             status, payload = self._node.handle_turn(body)
+            self._send_json(status, payload)
+            return
+        if path == "/node/cancel":
+            status, payload = self._node.handle_cancel()
             self._send_json(status, payload)
             return
         if path == "/node/exec":
@@ -656,6 +687,7 @@ class EdgeNodeServer:
         self._httpd: _EdgeHTTPServer | None = None
         self._thread: threading.Thread | None = None
         self._started_at: float | None = None
+        self._active_cancel_events: set[threading.Event] = set()
 
     @property
     def is_running(self) -> bool:
@@ -743,7 +775,26 @@ class EdgeNodeServer:
             tools=_deserialize_tools(payload.get("tools")),
             reasoning_effort=reasoning_effort,
             attachments=tuple(attachments),
+            ephemeral=bool(payload.get("ephemeral", False)),
         )
+
+    def handle_cancel(self) -> tuple[int, dict[str, Any]]:
+        """Signal all in-flight turns to cancel and terminate active local engine runs."""
+        with self._lock:
+            events = list(self._active_cancel_events)
+        cancelled = 0
+        for ev in events:
+            if not ev.is_set():
+                ev.set()
+                cancelled += 1
+        if self.local_engine is not None:
+            cancel_fn = getattr(self.local_engine, "cancel_active_turns", None)
+            if callable(cancel_fn):
+                try:
+                    cancelled = max(cancelled, int(cancel_fn() or 0))
+                except Exception:
+                    pass
+        return 200, {"ok": True, "cancelled": cancelled}
 
     @staticmethod
     def _serialize_turn_chunk(chunk: TurnChunk) -> dict[str, Any]:
@@ -900,6 +951,7 @@ class EdgeNodeServer:
                 errors="replace",
                 timeout=timeout,
                 check=False,
+                **({"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))} if os.name == "nt" else {}),
             )
         except subprocess.TimeoutExpired:
             return 504, {
@@ -1077,6 +1129,7 @@ class EdgeNodeClient:
         on_registered: Callable[[bool], None] | None = None,
         presence_enabled: bool = True,
         presence_tracker: Any | None = None,
+        sensors: Sequence[Callable[[], Any]] = (),
     ) -> None:
         cloud_cleaned = str(cloud_url).strip().rstrip("/")
         parsed_cloud = urllib.parse.urlparse(cloud_cleaned)
@@ -1119,6 +1172,7 @@ class EdgeNodeClient:
         self.request_timeout_sec: float = req_timeout
         self._on_error = on_error
         self._on_registered = on_registered
+        self.sensors: tuple[Callable[[], Any], ...] = tuple(sensors)
         self.presence_enabled: bool = bool(presence_enabled)
         if self.presence_enabled:
             if presence_tracker is not None:
@@ -1279,6 +1333,42 @@ class EdgeNodeClient:
             except Exception:
                 pass
 
+    def poll_sensors_once(self) -> int:
+        """巡检传感器并上推任务或显式允许转发的气泡，返回成功数。"""
+        forwarded = 0
+        for sensor in self.sensors:
+            try:
+                result = sensor()
+            except Exception as exc:
+                self._report_error("sensor", exc)
+                continue
+            events = result if isinstance(result, (list, tuple)) else (result,)
+            for event in events:
+                try:
+                    if isinstance(event, Mapping):
+                        kind = event.get("kind")
+                        payload = event.get("payload")
+                    else:
+                        kind = getattr(event, "kind", None)
+                        payload = getattr(event, "payload", None)
+                    if getattr(kind, "value", kind) != "bubble" or not isinstance(payload, Mapping):
+                        continue
+                    source = payload.get("source")
+                    if source != "task" and payload.get("forward_cloud") is not True:
+                        continue
+                    body = {
+                        key: payload[key]
+                        for key in ("text", "mood", "duration_sec", "label", "schedule_id", "respect_quiet")
+                        if key in payload
+                    }
+                    # 显式转发的其他本地来源使用 API 支持的通用 external 来源。
+                    body["source"] = source if source in ("external", "task") else "external"
+                    self._request_json("POST", "/api/bubble", body)
+                    forwarded += 1
+                except Exception as exc:
+                    self._report_error("sensor", exc)
+        return forwarded
+
     def _heartbeat_loop(self) -> None:
         while not self._stop_event.wait(self.heartbeat_sec):
             try:
@@ -1288,6 +1378,11 @@ class EdgeNodeClient:
                     self.send_heartbeat()
             except Exception as exc:
                 self._report_error("heartbeat", exc)
+            else:
+                try:
+                    self.poll_sensors_once()
+                except Exception as exc:
+                    self._report_error("sensor", exc)
 
     def start(self, *, fail_fast: bool = False) -> bool:
         """Register with cloud and launch the background heartbeat thread."""

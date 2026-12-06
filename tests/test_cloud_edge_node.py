@@ -842,6 +842,95 @@ class TestNodeBubbleAndClientLifecycle(unittest.TestCase):
                 self.assertEqual(code, 503)
                 self.assertFalse(res["ok"])
 
+    def test_client_sensor_filtering_fields_and_error_isolation(self) -> None:
+        from unittest import mock
+        from shinobu_core.protocol.events import Event, EventKind
+
+        errors = []
+        task_payload = {
+            "source": "task", "text": "任务完成", "label": "build",
+            "schedule_id": "task_1", "respect_quiet": False,
+            "mood": "happy", "duration_sec": 4.5,
+        }
+
+        def broken_sensor():
+            raise RuntimeError("sensor failed")
+
+        client = EdgeNodeClient(
+            "http://127.0.0.1:18790", "cloud-token",
+            advertise_url="http://127.0.0.1:18792", node_token="node-token",
+            presence_enabled=False, on_error=lambda stage, exc: errors.append((stage, exc)),
+            sensors=(
+                broken_sensor,
+                lambda: Event(kind=EventKind.BUBBLE, payload=task_payload),
+                lambda: {"kind": "bubble", "payload": {"source": "task", "text": "上传失败"}},
+                lambda: [
+                    {"kind": "state_changed", "payload": task_payload},
+                    {"kind": "bubble", "payload": {"source": "presence", "text": "本地消息"}},
+                    {"kind": "bubble", "payload": {"forward_cloud": 1, "text": "本地消息"}},
+                    {"kind": "bubble", "payload": None},
+                    {"kind": "bubble", "payload": {
+                        "source": "local_sensor", "forward_cloud": True,
+                        "text": "云端消息", "unexpected": "ignored",
+                    }},
+                ],
+                lambda: None,
+            ),
+        )
+        with mock.patch.object(client, "_request_json", side_effect=[
+            (200, {"ok": True}), RuntimeError("upload failed"), (200, {"ok": True}),
+        ]) as request:
+            self.assertEqual(client.poll_sensors_once(), 2)
+        self.assertEqual(request.call_args_list, [
+            mock.call("POST", "/api/bubble", task_payload),
+            mock.call("POST", "/api/bubble", {"source": "task", "text": "上传失败"}),
+            mock.call("POST", "/api/bubble", {"source": "external", "text": "云端消息"}),
+        ])
+        self.assertEqual([stage for stage, _ in errors], ["sensor", "sensor"])
+
+    def test_client_heartbeat_polls_sensors_after_registration_and_survives_errors(self) -> None:
+        from unittest import mock
+
+        errors = []
+        client = EdgeNodeClient(
+            "http://127.0.0.1:18790", "cloud-token",
+            advertise_url="http://127.0.0.1:18792", node_token="node-token",
+            presence_enabled=False, on_error=lambda stage, exc: errors.append(stage),
+        )
+        calls = []
+
+        def register():
+            calls.append("register")
+            client._registered = True
+
+        def poll():
+            calls.append("sensor")
+            if calls.count("sensor") == 1:
+                raise RuntimeError("sensor failed")
+            return 0
+
+        with mock.patch.object(client._stop_event, "wait", side_effect=[False, False, True]), \
+                mock.patch.object(client, "register", side_effect=register), \
+                mock.patch.object(client, "send_heartbeat", side_effect=lambda: calls.append("heartbeat")), \
+                mock.patch.object(client, "poll_sensors_once", side_effect=poll):
+            client._heartbeat_loop()
+        self.assertEqual(calls, ["register", "sensor", "heartbeat", "sensor"])
+        self.assertEqual(errors, ["sensor"])
+
+    def test_build_edge_node_injects_only_callable_kernel_sensors(self) -> None:
+        from types import SimpleNamespace
+        from unittest import mock
+        from shinobu_core.server.cli import build_edge_node
+
+        sensor = lambda: None
+        kernel = SimpleNamespace(sensors={"task": sensor, "disabled": None})
+        with mock.patch("shinobu_core.server.cli.EdgeNodeServer"):
+            _, client = build_edge_node(
+                kernel, cloud_url="http://127.0.0.1:18790",
+                engine_name="none", presence_enabled=False,
+            )
+        self.assertEqual(client.sensors, (sensor,))
+
     def test_client_register_heartbeat_reregister_and_graceful_unregister(self) -> None:
         cloud = _MockCloudControlPlane(expected_token="cloud-secret")
         cloud_url = cloud.start()
@@ -1058,7 +1147,7 @@ class TestNodeBubbleAndClientLifecycle(unittest.TestCase):
         cb_err = lambda stage, exc: None
         cb_reg = lambda is_re: None
         _srv, real_client = cli_mod.build_edge_node(
-            object(),  # type: ignore[arg-type]
+            mock.Mock(sensors={}),
             cloud_url="http://127.0.0.1:18790",
             engine_name="none",
             presence_enabled=False,
@@ -1915,6 +2004,114 @@ class TestHybridEdgeMediaForwarding(unittest.TestCase):
                 assert isinstance(eng2, AgyCliEngine)
                 self.assertEqual(eng2.media_dir, custom_media.resolve())
                 self.assertIn(str(custom_media.resolve()), eng2._cli_add_dirs())
+
+
+class TestHybridEphemeralAndRemoteCancel(unittest.TestCase):
+    def test_ephemeral_passthrough_and_remote_cancel_no_cloud_fallback(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        class _CancellableSlowEngine:
+            def __init__(self) -> None:
+                self.name = "slow_local"
+                self.model = "local-m"
+                self.seen_requests: list[TurnRequest] = []
+                self.cancel_calls: int = 0
+                self.started_ev = threading.Event()
+
+            def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
+                self.seen_requests.append(req)
+                if req.user_text == "fast":
+                    yield TurnChunk(delta="fast-ok")
+                    yield TurnChunk(delta="", done=True)
+                    return
+                self.started_ev.set()
+                for _ in range(100):
+                    if req.cancel_event is not None and req.cancel_event.is_set():
+                        raise TurnCancelledError("cancelled in slow local")
+                    time.sleep(0.05)
+                yield TurnChunk(delta="should-not-finish")
+                yield TurnChunk(delta="", done=True)
+
+            def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
+                return {"ok": True}
+
+            def cancel_active_turns(self) -> int:
+                self.cancel_calls += 1
+                return 1
+
+        local_eng = _CancellableSlowEngine()
+        cloud_fallback = _FakeCloudFallbackEngine()
+        with tempfile.TemporaryDirectory() as tmp:
+            server = EdgeNodeServer(
+                local_engine=local_eng,
+                node_token="tok-cancel",
+                allowed_roots=[Path(tmp)],
+                bind_host="127.0.0.1",
+                port=0,
+                sse_keepalive_sec=0.1,
+            )
+            server.start()
+            try:
+                registry = WorkerRegistry()
+                registry.register(
+                    WorkerRecord(
+                        worker_id="home_pc",
+                        base_url=server.base_url,
+                        token="tok-cancel",
+                        capabilities=("brain",),
+                        role="primary",
+                    )
+                )
+                hybrid = HybridRouterEngine(
+                    cloud_fallback=cloud_fallback,
+                    registry=registry,
+                    route_mode="auto",
+                )
+
+                # 1. Verify ephemeral=True passthrough
+                fast_chunks = list(
+                    hybrid.stream_turn(
+                        TurnRequest(
+                            episode_id="ep-1",
+                            system_prefix="sys",
+                            user_text="fast",
+                            ephemeral=True,
+                        )
+                    )
+                )
+                self.assertEqual("".join(c.delta for c in fast_chunks), "fast-ok")
+                self.assertTrue(local_eng.seen_requests[0].ephemeral)
+
+                # 2. Verify cancel_active_turns triggers /node/cancel & raises TurnCancelledError without cloud fallback
+                err_holder: list[Exception] = []
+
+                def _run_slow() -> None:
+                    try:
+                        list(
+                            hybrid.stream_turn(
+                                TurnRequest(
+                                    episode_id="ep-1",
+                                    system_prefix="sys",
+                                    user_text="slow",
+                                )
+                            )
+                        )
+                    except Exception as exc:
+                        err_holder.append(exc)
+
+                t = threading.Thread(target=_run_slow, daemon=True)
+                t.start()
+                self.assertTrue(local_eng.started_ev.wait(timeout=3.0))
+                cancelled = hybrid.cancel_active_turns()
+                t.join(timeout=3.0)
+                self.assertFalse(t.is_alive())
+                self.assertGreaterEqual(cancelled, 1)
+                self.assertGreaterEqual(local_eng.cancel_calls, 1)
+                self.assertEqual(len(err_holder), 1)
+                self.assertIsInstance(err_holder[0], TurnCancelledError)
+                self.assertEqual(cloud_fallback.calls, 0)
+            finally:
+                server.stop()
 
 
 if __name__ == "__main__":

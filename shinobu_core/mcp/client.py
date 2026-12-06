@@ -489,6 +489,7 @@ class McpStdioClient:
                 env=env,
                 shell=False,
                 bufsize=0,
+                **({"creationflags": int(getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000))} if os.name == "nt" else {}),
             )
         except OSError as exc:
             raise McpClientError(

@@ -399,15 +399,19 @@ class TestCliAndDualGate(unittest.TestCase):
 
             env_patch = {
                 "SHINOBU_AGY_CWD": str(custom_cwd),
+                "SHINOBU_AGY_PROJECT": "  env project  ",
                 "SHINOBU_AGY_ADD_DIRS": os.pathsep.join([str(dir_a), str(dir_b), str(dir_a), ""]),
                 "SHINOBU_AGY_SKIP_PERMISSIONS": "1",
                 "SHINOBU_AGY_SETTINGS": '{"toolPermission":"allow"}',
             }
             with mock.patch.dict(os.environ, env_patch, clear=False):
-                kw = _build_agy_cli_kwargs(kernel, add_dirs=[dir_b, tmp_path / "dir_c"])
+                kw = _build_agy_cli_kwargs(
+                    kernel, add_dirs=[dir_b, tmp_path / "dir_c"], default_project="fallback"
+                )
 
             self.assertEqual(Path(kw["cwd"]), custom_cwd.resolve())
             self.assertTrue(custom_cwd.is_dir())
+            self.assertEqual(kw["project"], "env project")
             self.assertEqual(
                 kw["add_dirs"],
                 (
@@ -422,6 +426,7 @@ class TestCliAndDualGate(unittest.TestCase):
             # build_edge_node must NOT leak allowed_roots into agy_cli add_dirs
             clean_env = {
                 "SHINOBU_AGY_CWD": "",
+                "SHINOBU_AGY_PROJECT": "  ",
                 "SHINOBU_AGY_ADD_DIRS": "",
                 "SHINOBU_AGY_SKIP_PERMISSIONS": "",
                 "SHINOBU_AGY_SETTINGS": "",
@@ -437,7 +442,9 @@ class TestCliAndDualGate(unittest.TestCase):
                 return eng
 
             with (
-                mock.patch.dict(os.environ, clean_env, clear=False),
+                mock.patch.dict(
+                    os.environ, {**clean_env, "SHINOBU_AGY_PROJECT": "env project"}, clear=False
+                ),
                 mock.patch("shinobu_core.server.cli.create_engine", side_effect=_spy_node_create),
             ):
                 build_edge_node(
@@ -445,20 +452,30 @@ class TestCliAndDualGate(unittest.TestCase):
                     cloud_url="http://127.0.0.1:18790",
                     engine_name="agy_cli",
                     allowed_roots=[dir_root],
+                    agy_project="  node project  ",
                     agy_add_dirs=[dir_a],
                     agy_skip_permissions=True,
                 )
             node_engine = captured_node_engine["engine"]
+            self.assertEqual(getattr(node_engine, "project"), "node project")
             self.assertEqual(getattr(node_engine, "add_dirs"), (str(dir_a.resolve()),))
             self.assertNotIn(str(dir_root.resolve()), getattr(node_engine, "add_dirs"))
             self.assertTrue(getattr(node_engine, "skip_permissions"))
 
-            # CLI parser accepts repeatable --agy-add-dir and --agy-skip-permissions
+            with mock.patch.dict(os.environ, clean_env, clear=False):
+                self.assertEqual(
+                    _build_agy_cli_kwargs(kernel, project=" ", default_project=" fallback ")["project"],
+                    "fallback",
+                )
+                self.assertNotIn("project", _build_agy_cli_kwargs(kernel))
+
             parsed = build_parser().parse_args(
                 [
                     "node",
                     "--cloud-url",
                     "http://127.0.0.1:18790",
+                    "--agy-project",
+                    "node project",
                     "--agy-add-dir",
                     str(dir_a),
                     "--agy-add-dir",
@@ -466,6 +483,7 @@ class TestCliAndDualGate(unittest.TestCase):
                     "--agy-skip-permissions",
                 ]
             )
+            self.assertEqual(parsed.agy_project, "node project")
             self.assertEqual(parsed.agy_add_dir, [str(dir_a), str(dir_b)])
             self.assertTrue(parsed.agy_skip_permissions)
 
@@ -792,6 +810,7 @@ class TestCliAndDualGate(unittest.TestCase):
                     "SHINOBU_API_KEY": secret_val,
                     "GEMINI_API_KEY": gemini_secret,
                     "SHINOBU_AGY_MODE": "gemini",
+                    "SHINOBU_AGY_PROJECT": "  doctor project  ",
                     "SHINOBU_MODEL": "gemini-2.5-pro",
                     "SHINOBU_BASE_URL": "",
                     "SHINOBU_MODEL_PATH": "",
@@ -815,6 +834,7 @@ class TestCliAndDualGate(unittest.TestCase):
                     self.assertTrue(data["drivers"]["agy_sdk"]["available"])
                     self.assertTrue(data["drivers"]["agy_sdk"]["ready"])
                     self.assertFalse(data["drivers"]["agy_cli"]["available"])
+                    self.assertEqual(data["drivers"]["agy_cli"]["project"], "doctor project")
                     self.assertTrue(data["credentials"]["shinobu_api_key"]["present"])
                     self.assertTrue(data["credentials"]["gemini_api_key"]["present"])
                     self.assertTrue(data["plugins"]["healthy"])
@@ -3120,7 +3140,7 @@ class TestCliAndDualGate(unittest.TestCase):
             )
             self.assertTrue(ns_disabled.no_presence)
 
-            captured_presence: list[object] = []
+            captured_node_options: list[tuple[object, object]] = []
 
             class _FakeSrv:
                 def start(self) -> dict[str, object]:
@@ -3140,7 +3160,7 @@ class TestCliAndDualGate(unittest.TestCase):
                     return None
 
             def _spy_build_node(*_args: object, **kwargs: object) -> tuple[_FakeSrv, _FakeCli]:
-                captured_presence.append(kwargs.get("presence_enabled"))
+                captured_node_options.append((kwargs.get("presence_enabled"), kwargs.get("agy_project")))
                 return _FakeSrv(), _FakeCli()
 
             with (
@@ -3158,11 +3178,13 @@ class TestCliAndDualGate(unittest.TestCase):
                             "--cloud-token",
                             "tok",
                             "--no-presence",
+                            "--agy-project",
+                            "node project",
                         ],
                         kernel=kernel,
                     )
             self.assertEqual(rc, 0)
-            self.assertEqual(captured_presence, [False])
+            self.assertEqual(captured_node_options, [(False, "node project")])
 
     def test_gate2_whitehat_purity_scan(self) -> None:
         """Gate 2: shinobu-public/ contains zero private references or local user-home paths."""

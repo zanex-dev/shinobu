@@ -47,6 +47,7 @@ from shinobu_core.core.kernel import (
 )
 from shinobu_core.engines import create_engine
 from shinobu_core.engines.agy_engines import _augmented_agy_path
+from shinobu_core.intel import AntigravityIntelWatcher, IntelDigestSensor
 from shinobu_core.mcp.client import (
     MCP_CONFIG_FILENAME,
     McpClientManager,
@@ -273,12 +274,14 @@ def _build_agy_cli_kwargs(
     cwd: str | Path | None = None,
     effort: str | None = None,
     agent_mode: str | None = None,
+    project: str | None = None,
     persistent: bool | None = None,
     add_dirs: Sequence[str | Path] | None = None,
     media_dir: str | Path | None = None,
     skip_permissions: bool | None = None,
     settings: str | dict[str, Any] | None = None,
     default_effort: str = "",
+    default_project: str = "",
     default_persistent: bool | None = None,
 ) -> dict[str, object]:
     runtime_dir = (kernel.home.expanduser().resolve() / "runtime")
@@ -305,6 +308,11 @@ def _build_agy_cli_kwargs(
         agent_mode.strip()
         if agent_mode is not None
         else os.environ.get("SHINOBU_AGY_MODE", "").strip()
+    )
+    eff_project = (
+        (project or "").strip()
+        or os.environ.get("SHINOBU_AGY_PROJECT", "").strip()
+        or default_project.strip()
     )
     env_persistent = _parse_optional_bool(os.environ.get("SHINOBU_AGY_PERSISTENT", ""))
     if persistent is False:
@@ -365,6 +373,8 @@ def _build_agy_cli_kwargs(
         out["effort"] = eff_effort
     if eff_mode:
         out["agent_mode"] = eff_mode
+    if eff_project:
+        out["project"] = eff_project
     if eff_persistent is not None:
         out["persistent"] = eff_persistent
     if merged_add_dirs:
@@ -711,6 +721,20 @@ def build_daemon(
         if presence_env not in ("0", "false", "no", "off"):
             heartbeat.add_sensor(PresenceEvaluator(registry))
 
+        intel_enabled = os.environ.get("SHINOBU_INTEL_ENABLED", "0").strip() == "1"
+        try:
+            intel_hour = int(os.environ.get("SHINOBU_INTEL_HOUR", "9").strip())
+        except ValueError:
+            intel_hour = 9
+        if not 0 <= intel_hour <= 23:
+            intel_hour = 9
+        intel_sensor = IntelDigestSensor(
+            AntigravityIntelWatcher(home, tz_offset_hours=tz_offset_hours),
+            enabled=intel_enabled, target_hour=intel_hour,
+        )
+        if intel_enabled:
+            heartbeat.add_sensor(intel_sensor)
+
         daemon = DaemonServer(
             orchestrator=orchestrator,
             state_machine=state_machine,
@@ -722,6 +746,7 @@ def build_daemon(
             worker_registry=registry,
             approval_gate=gate,
             tts_router=tts,
+            intel_sensor=intel_sensor,
         )
         daemon_ref.append(daemon)
         if mcp_manager is not None:
@@ -1082,6 +1107,10 @@ def build_telegram_bridge(
                 if not isinstance(ev, dict):
                     continue
                 payload = ev.get("payload") if isinstance(ev.get("payload"), dict) else ev
+                if ev.get("kind") == "cancelled":
+                    from shinobu_core.protocol.engine import TurnCancelledError
+
+                    raise TurnCancelledError("daemon turn cancelled")
                 if ev.get("kind") == "error":
                     err_detail = str(
                         payload.get("error") or payload.get("detail") or "unknown daemon error"
@@ -1097,6 +1126,10 @@ def build_telegram_bridge(
             return final_text or "".join(deltas)
 
         if isinstance(data, dict):
+            if data.get("cancelled") is True:
+                from shinobu_core.protocol.engine import TurnCancelledError
+
+                raise TurnCancelledError("daemon turn cancelled")
             for key in ("reply", "assistant_text", "text", "message", "content"):
                 val = data.get(key)
                 if isinstance(val, str) and val.strip():
@@ -1460,6 +1493,27 @@ def build_telegram_bridge(
         effective_progress_hb = float(raw_progress_hb) if raw_progress_hb else 45.0
     except ValueError:
         effective_progress_hb = 45.0
+    raw_workers = os.environ.get("SHINOBU_TELEGRAM_WORKERS", "").strip()
+    try:
+        effective_workers = max(1, int(raw_workers)) if raw_workers else 4
+    except ValueError:
+        effective_workers = 4
+
+    def _on_cancel() -> Any:
+        return _daemon_http_call(
+            base,
+            daemon_token,
+            "POST",
+            "/api/chat/cancel",
+            {},
+            timeout=10.0,
+        )
+
+    def _on_intel(mode: str) -> Any:
+        return _daemon_http_call(
+            base, daemon_token, "POST", "/api/intel/digest",
+            {"full": mode == "full", "push": False}, timeout=180.0,
+        )
 
     return TelegramBotBridge(
         bot_token,
@@ -1477,6 +1531,9 @@ def build_telegram_bridge(
         on_session=_on_session,
         on_new_session=_on_new_session,
         on_remind=_on_remind,
+        on_cancel=_on_cancel,
+        on_intel=_on_intel,
+        max_chat_workers=effective_workers,
         register_commands=register_commands,
         api_base=api_base,
         media_enabled_default=media_enabled_default,
@@ -1653,6 +1710,7 @@ def build_edge_node(
     heartbeat_sec: float = 15.0,
     effort: str | None = None,
     agy_mode: str | None = None,
+    agy_project: str | None = None,
     persistent: bool = True,
     agy_add_dirs: Sequence[Path | str] | None = None,
     agy_skip_permissions: bool | None = None,
@@ -1697,6 +1755,7 @@ def build_edge_node(
             kernel,
             effort=effort,
             agent_mode=agy_mode,
+            project=agy_project,
             persistent=persistent,
             add_dirs=agy_add_dirs,
             media_dir=node_media_dir,
@@ -1741,6 +1800,7 @@ def build_edge_node(
         on_error=on_error,
         on_registered=on_registered,
         presence_enabled=effective_presence,
+        sensors=tuple(sensor for sensor in kernel.sensors.values() if callable(sensor)),
     )
     return server, client
 
@@ -1811,6 +1871,7 @@ def _cmd_node(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         heartbeat_sec=heartbeat_sec,
         effort=getattr(args, "effort", None),
         agy_mode=getattr(args, "agy_mode", None),
+        agy_project=getattr(args, "agy_project", None),
         persistent=not bool(getattr(args, "no_persistent", False)),
         agy_add_dirs=getattr(args, "agy_add_dir", None),
         agy_skip_permissions=True if bool(getattr(args, "agy_skip_permissions", False)) else None,
@@ -2728,6 +2789,7 @@ def collect_doctor_report(kernel: ShinobuKernel) -> dict[str, Any]:
                 "binary": agy_bin_name,
                 "resolved_path": agy_bin_path,
                 "model": model,
+                "project": os.environ.get("SHINOBU_AGY_PROJECT", "").strip(),
                 "settings_present": agy_cli_settings["settings_present"],
                 "tool_permission": agy_cli_settings["tool_permission"],
                 "allow_non_workspace_access": agy_cli_settings["allow_non_workspace_access"],
@@ -3198,6 +3260,11 @@ def build_parser(kernel: ShinobuKernel | None = None) -> argparse.ArgumentParser
         help="Optional agy_cli agent mode such as 'auto' (default: $SHINOBU_AGY_MODE).",
     )
     p_node.add_argument(
+        "--agy-project",
+        default=None,
+        help="Project passed to agy_cli for new conversations (default: $SHINOBU_AGY_PROJECT).",
+    )
+    p_node.add_argument(
         "--no-persistent",
         action="store_true",
         default=False,
@@ -3273,10 +3340,27 @@ def build_parser(kernel: ShinobuKernel | None = None) -> argparse.ArgumentParser
     )
     p_avatar.set_defaults(func=_cmd_avatar)
 
+    p_intel = subparsers.add_parser("intel", help="获取开发情报简报。")
+    p_intel.add_argument("--full", action="store_true", help="忽略水位，重看当前全部情报。")
+    p_intel.add_argument("--no-mark", action="store_true", help="只读预览，不推进水位。")
+    p_intel.add_argument("--json", action="store_true", help="输出 JSON。")
+    p_intel.set_defaults(func=_cmd_intel)
+
     if kernel is not None:
         kernel.apply_cli(subparsers)
 
     return parser
+
+
+def _cmd_intel(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
+    result = AntigravityIntelWatcher(kernel.home).run_digest(
+        mark_seen=not args.no_mark, ignore_watermark=args.full,
+    )
+    if args.json:
+        print(json.dumps(result, ensure_ascii=False, indent=2))
+    else:
+        print(result.get("text", ""))
+    return 0 if result.get("ok", False) else 1
 
 
 def _cmd_tts_gateway(args: argparse.Namespace, kernel: ShinobuKernel) -> int:

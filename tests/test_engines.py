@@ -11,6 +11,7 @@ import os
 import sys
 import tempfile
 import threading
+import time
 import types
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -1420,6 +1421,8 @@ class TestAgyCliEngine(unittest.TestCase):
                 eng1 = AgyCliEngine(
                     binary="agy",
                     model="gemini-2.5-flash",
+                    project="  sample project  ",
+                    extra_args=("--tail",),
                     session_map_path=str(session_map),
                 )
                 req1 = TurnRequest(
@@ -1434,6 +1437,7 @@ class TestAgyCliEngine(unittest.TestCase):
                 cmd1 = popen_mock.call_args_list[0].args[0]
                 self.assertIn("--model", cmd1)
                 self.assertEqual(cmd1[cmd1.index("--model") + 1], "gemini-2.5-flash")
+                self.assertEqual(cmd1[-3:], ["--project", "sample project", "--tail"])
                 self.assertNotIn("--conversation", cmd1)
                 self.assertIn("Frozen Persona", cmd1[2])
                 self.assertIn("prior context", cmd1[2])
@@ -1446,6 +1450,7 @@ class TestAgyCliEngine(unittest.TestCase):
                 eng2 = AgyCliEngine(
                     binary="agy",
                     model="gemini-2.5-flash",
+                    project="sample project",
                     session_map_path=str(session_map),
                 )
                 req2 = TurnRequest(
@@ -1462,6 +1467,7 @@ class TestAgyCliEngine(unittest.TestCase):
                 self.assertEqual(cmd2[cmd2.index("--model") + 1], "gemini-2.5-flash")
                 self.assertIn("--conversation", cmd2)
                 self.assertEqual(cmd2[cmd2.index("--conversation") + 1], "agy-real-conv-777")
+                self.assertNotIn("--project", cmd2)
                 self.assertEqual(cmd2[2], "follow-up only")
                 self.assertNotIn("Frozen Persona", cmd2[2])
                 self.assertNotIn("prior context", cmd2[2])
@@ -2090,9 +2096,11 @@ class TestAgyCliEngine(unittest.TestCase):
             p_engine = AgyCliEngine(
                 binary="agy",
                 persistent=True,
+                project="  sample project  ",
                 add_dirs=("/opt/p_dir",),
                 skip_permissions=True,
                 settings="  /opt/custom_settings.json  ",
+                extra_args=("--tail",),
                 timeout=5.0,
             )
             try:
@@ -2106,6 +2114,10 @@ class TestAgyCliEngine(unittest.TestCase):
                 self.assertIn("--dangerously-skip-permissions", p_cmd)
                 self.assertIn("--settings", p_cmd)
                 self.assertEqual(p_cmd[p_cmd.index("--settings") + 1], "/opt/custom_settings.json")
+                self.assertEqual(p_cmd[-3:], ["--project", "sample project", "--tail"])
+                resume_cmd = p_engine._build_persistent_command("agy", "saved-conv")
+                self.assertEqual(resume_cmd[-3:], ["--conversation", "saved-conv", "--tail"])
+                self.assertNotIn("--project", resume_cmd)
                 self.assertEqual(popen_persist_mock.call_args.kwargs.get("creationflags"), 0x08000000)
             finally:
                 p_engine.close()
@@ -3680,6 +3692,140 @@ class TestMultimodalAndMediaStaging(unittest.TestCase):
             self.assertEqual(len(staged), 1)
             self.assertEqual(staged[0].read_bytes(), raw_pdf)
             self.assertIn(str(staged[0].resolve()), prompt)
+
+
+class TestParallelEphemeralAndCancel(unittest.TestCase):
+    def test_agy_cli_ephemeral_parallel_and_no_conv_pollution(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "fake_agy.py"
+            script.write_text(
+                "import json, sys, time\n"
+                "args = sys.argv[1:]\n"
+                "assert '--conversation' not in args, f'unexpected --conversation in {args}'\n"
+                "time.sleep(0.15)\n"
+                "print(json.dumps({'conversation_id': 'ephemeral-conv-999', 'delta': 'ok'}), flush=True)\n"
+                "print(json.dumps({'type': 'done'}), flush=True)\n",
+                encoding="utf-8",
+            )
+            wrapper = Path(tmp) / ("fake_agy.cmd" if os.name == "nt" else "fake_agy.sh")
+            if os.name == "nt":
+                wrapper.write_text(f'@echo off\n"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+            else:
+                wrapper.write_text(f'#!/bin/sh\n"{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+                os.chmod(wrapper, 0o755)
+
+            session_map = Path(tmp) / "sessions.json"
+            engine = AgyCliEngine(
+                binary=str(wrapper),
+                persistent=True,
+                session_map_path=str(session_map),
+                timeout=10.0,
+            )
+            engine._episode_conversations["ep-1"] = "main-conv-1"
+
+            results: list[str] = []
+            errors: list[Exception] = []
+
+            def _run(idx: int) -> None:
+                try:
+                    req = TurnRequest(
+                        episode_id="ep-1",
+                        system_prefix="sys",
+                        user_text=f"hi-{idx}",
+                        ephemeral=True,
+                    )
+                    text = "".join(c.delta for c in engine.stream_turn(req))
+                    results.append(text)
+                except Exception as exc:
+                    errors.append(exc)
+
+            t0 = time.monotonic()
+            threads = [threading.Thread(target=_run, args=(i,)) for i in range(2)]
+            for t in threads:
+                t.start()
+            for t in threads:
+                t.join(timeout=5.0)
+            elapsed = time.monotonic() - t0
+
+            self.assertFalse(errors, msg=f"unexpected errors: {errors}")
+            self.assertEqual(results, ["ok", "ok"])
+            self.assertEqual(engine._episode_conversations.get("ep-1"), "main-conv-1")
+            self.assertLess(elapsed, 2.5)
+            self.assertTrue(issubclass(TurnCancelledError, RuntimeError))
+
+    def test_agy_cli_cancel_event_and_cancel_active_turns(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp) / "slow_agy.py"
+            script.write_text(
+                "import json, time\n"
+                "print(json.dumps({'delta': 'start'}), flush=True)\n"
+                "time.sleep(10.0)\n",
+                encoding="utf-8",
+            )
+            wrapper = Path(tmp) / ("slow_agy.cmd" if os.name == "nt" else "slow_agy.sh")
+            if os.name == "nt":
+                wrapper.write_text(f'@echo off\n"{sys.executable}" "{script}" %*\n', encoding="utf-8")
+            else:
+                wrapper.write_text(f'#!/bin/sh\n"{sys.executable}" "{script}" "$@"\n', encoding="utf-8")
+                os.chmod(wrapper, 0o755)
+
+            engine = AgyCliEngine(binary=str(wrapper), persistent=False, timeout=15.0)
+            cancel_ev = threading.Event()
+            req = TurnRequest(
+                episode_id="ep-cancel",
+                system_prefix="sys",
+                user_text="wait",
+                ephemeral=True,
+                cancel_event=cancel_ev,
+            )
+
+            def _trigger() -> None:
+                time.sleep(0.15)
+                cancel_ev.set()
+
+            threading.Thread(target=_trigger, daemon=True).start()
+            t0 = time.monotonic()
+            with self.assertRaises(TurnCancelledError):
+                list(engine.stream_turn(req))
+            self.assertLess(time.monotonic() - t0, 3.0)
+
+            # Also verify cancel_active_turns()
+            req2 = TurnRequest(
+                episode_id="ep-cancel-2",
+                system_prefix="sys",
+                user_text="wait2",
+                ephemeral=True,
+            )
+
+            def _trigger_all() -> None:
+                time.sleep(0.2)
+                engine.cancel_active_turns()
+
+            threading.Thread(target=_trigger_all, daemon=True).start()
+            t1 = time.monotonic()
+            with self.assertRaises(TurnCancelledError):
+                list(engine.stream_turn(req2))
+            self.assertLess(time.monotonic() - t1, 3.0)
+
+    def test_openai_compat_cancel_event_raises_turn_cancelled(self) -> None:
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        eng = OpenAICompatEngine(base_url="http://127.0.0.1:9/v1", model="test")
+        ev = threading.Event()
+        ev.set()
+        req = TurnRequest(
+            episode_id="ep-oai",
+            system_prefix="sys",
+            user_text="hi",
+            cancel_event=ev,
+        )
+        with self.assertRaises(TurnCancelledError):
+            list(eng.stream_turn(req))
+        self.assertEqual(eng.cancel_active_turns(), 0)
 
 
 if __name__ == "__main__":

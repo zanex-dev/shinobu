@@ -7,6 +7,7 @@ from shinobu_core.protocol.engine import (
     EngineAdapter,
     MediaAttachment,
     ToolSpec,
+    TurnCancelledError,
     TurnChunk,
     TurnRequest,
 )
@@ -24,6 +25,7 @@ __all__ = [
     "EventKindLiteral",
     "MediaAttachment",
     "ToolSpec",
+    "TurnCancelledError",
     "TurnChunk",
     "TurnRequest",
     "VALID_EVENT_KINDS",

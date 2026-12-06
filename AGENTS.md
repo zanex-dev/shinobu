@@ -29,15 +29,20 @@
 | 子包路径 | 核心职责边界 | 关联禁区与协作契约 |
 |---|---|---|
 | `shinobu_core/core/` | 微内核生命周期、插件宿主注册表（`entry_points("shinobu.plugins")`）、事件总线与钩子分发 | 保持零业务耦合，不感知具体引擎或外设通道 |
-| `shinobu_core/protocol/` | 跨模块标准数据契约、请求/响应消息模型、流式事件帧与错误码定义 | 纯数据结构与序列化逻辑，不含 I/O 副作用 |
-| `shinobu_core/engines/` | `EngineAdapter` 抽象协议与后端推理引擎实现（含 `agy_engines.py`） | 唯一允许触碰底层 SDK / CLI 参数与会话状态的模块 |
-| `shinobu_core/runtime/` | `orchestrator` 会话编排器、多轮上下文组装、工具调度闭环与并发控制 | 仅经 `EngineAdapter` 驱动推理，不直接操作子进程 |
+| `shinobu_core/protocol/` | 跨模块标准数据契约、请求/响应消息模型、流式事件帧（含 `cancelled`）与 `TurnCancelledError` 错误定义 | 纯数据结构与序列化逻辑，不含 I/O 副作用 |
+| `shinobu_core/engines/` | `EngineAdapter` 抽象协议与后端推理引擎实现（含 `agy_engines.py` 无锁 `ephemeral` 支线与 `cancel_active_turns`） | 唯一允许触碰底层 SDK / CLI 参数与会话状态的模块 |
+| `shinobu_core/runtime/` | `orchestrator` 会话编排器、成对原子落库（`append_turn_batch`）、并发支线与主动取消编排 | 仅经 `EngineAdapter` 驱动推理，不直接操作子进程 |
 | `shinobu_core/soul/` | 人格配置加载（`loader.py`）与 L0 系统提示词不可变冻结（`prefix_freezer.py`） | 独占 L0 前缀区，禁止混入动态时间戳或易变状态 |
 | `shinobu_core/memory/` | 结构化记忆存储、检索接口与尾部注入工具（`tools.py`） | 严格尾部追加，严禁修改 `soul/` 产出的冻结前缀 |
 | `shinobu_core/mcp/` | Model Context Protocol 桥接器、外部工具发现与标准协议转发 | 仅负责协议适配与工具路由，不越权管理宿主沙箱 |
-| `shinobu_core/server/` | 本地 CLI 入口（`cli.py`）与常驻 HTTP/SSE 守护服务（`daemon.py`） | 薄接口转发层，核心状态统一委托 `runtime/` 与 `cloud/` |
-| `shinobu_core/cloud/` | 云边协同核心、`edge_node` 边缘节点、Telegram/TTS 路由及终端 `approval.py` / `sandbox.py` | 终端沙箱仅管控边缘/云端命令执行，不侵入引擎内生工具 |
+| `shinobu_core/server/` | 本地 CLI 入口（`cli.py`）与常驻 HTTP/SSE 守护服务（`daemon.py`，含忙时派生与 `POST /api/chat/cancel`） | 薄接口转发层，核心状态统一委托 `runtime/` 与 `cloud/` |
+| `shinobu_core/cloud/` | 云边协同核心、`edge_node`（含 `/node/cancel`）、Telegram 并发工作池与 `/stop` 截断、TTS 路由及终端沙箱 | 终端沙箱仅管控边缘/云端命令执行，不侵入引擎内生工具 |
 | `shinobu_core/ui/` | 桌面交互外壳、形象资源安装器与内嵌 Web 控制台（`web_console.py`） | 纯展示与交互控制层，通过标准 HTTP/CLI 接口通信 |
+| `shinobu_core/intel/` | 开发情报采集、水位持久化与每日简报传感器 | 标准库实现；每日采集默认关闭，由 `SHINOBU_INTEL_ENABLED=1` 开启，`SHINOBU_INTEL_HOUR` 默认 9 点 |
+
+情报接入路标：`daemon.py` 的 `GET /api/intel`、`POST /api/intel/digest`；`telegram_bridge.py` 的 `_handle_intel_command` 支持 `/intel`、`/agy`、`/news`；`cli.py` 的 `_cmd_intel` 支持 `shinobu intel [--full] [--no-mark] [--json]`。定向验证：`python -m unittest discover -s tests -p "test_intel_digest.py" -v`。
+
+主动事件接入路标：`edge_node.py` 的 `EdgeNodeClient.poll_sensors_once()` 转发传感器气泡至 `POST /api/bubble`；`daemon.py` 校验来源及 `schedule_id`、`label`、`respect_quiet` 后发布事件；`telegram_bridge.py` 的 `push_proactive_event()` 负责会话切换后的推送、事件去重与按来源和标签冷却。定向验证：`test_cloud_edge_node.py`、`test_cloud_telegram.py`；插件关闭时仍须通过 `test_kernel.py`。
 
 ---
 

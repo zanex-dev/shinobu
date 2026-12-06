@@ -14,7 +14,25 @@ import urllib.parse
 import urllib.request
 
 from shinobu_core.cloud.registry import WorkerRecord, WorkerRegistry
-from shinobu_core.protocol.engine import EngineAdapter, ToolSpec, TurnChunk, TurnRequest
+from shinobu_core.protocol.engine import (
+    EngineAdapter,
+    ToolSpec,
+    TurnCancelledError,
+    TurnChunk,
+    TurnRequest,
+)
+
+
+def _is_cancel_set(cancel_event: Any) -> bool:
+    if cancel_event is None:
+        return False
+    fn = getattr(cancel_event, "is_set", None)
+    if callable(fn):
+        try:
+            return bool(fn())
+        except Exception:
+            return False
+    return bool(cancel_event)
 
 
 def normalize_reasoning_effort(level: str | None) -> str:
@@ -157,6 +175,9 @@ class HybridRouterEngine:
         self._route_lock = threading.Lock()
         self._route_mode: str = normalized_route_mode
         self._last_route: dict[str, Any] | None = None
+        self._active_lock = threading.Lock()
+        self._active_responses: set[Any] = set()
+        self._active_cancels: set[threading.Event] = set()
 
     @property
     def model(self) -> str:
@@ -274,6 +295,15 @@ class HybridRouterEngine:
         return f"{base}/node/turn"
 
     @staticmethod
+    def _worker_cancel_url(worker: WorkerRecord) -> str:
+        base = worker.base_url.rstrip("/")
+        if base.endswith("/node/turn"):
+            base = base[: -len("/node/turn")]
+        if base.endswith("/node/cancel"):
+            return base
+        return f"{base}/node/cancel"
+
+    @staticmethod
     def _build_headers(worker: WorkerRecord, *, accept_sse: bool) -> dict[str, str]:
         headers = {
             "Content-Type": "application/json",
@@ -340,6 +370,7 @@ class HybridRouterEngine:
             "user_text": req.user_text,
             "tools": [tool.to_schema() for tool in req.tools if isinstance(tool, ToolSpec)],
             "model": model,
+            "ephemeral": bool(getattr(req, "ephemeral", False)),
         }
         if effective_effort:
             payload["reasoning_effort"] = effective_effort
@@ -503,79 +534,166 @@ class HybridRouterEngine:
         *,
         stream_state: dict[str, Any] | None = None,
     ) -> Iterator[TurnChunk]:
+        cancel_event = getattr(req, "cancel_event", None)
+        if _is_cancel_set(cancel_event):
+            raise TurnCancelledError("HybridRouterEngine turn cancelled before request")
+
         payload = self._serialize_turn_request(
             req,
             self.model,
             reasoning_effort=self.reasoning_effort,
         )
         state = stream_state if stream_state is not None else {"accepted": False, "keepalive_count": 0}
-        with self._open_worker_request(worker, payload, accept_sse=True) as resp:
-            content_type = (resp.headers.get("Content-Type") or "").lower()
-            if "text/event-stream" not in content_type:
-                raw_body = resp.read().decode("utf-8", errors="replace").strip()
-                if not raw_body:
-                    raise RuntimeError("remote worker returned empty body")
-                data = json.loads(raw_body)
-                chunks = self._parse_json_turn_chunks(data)
-                if not chunks:
-                    raise RuntimeError("remote worker returned no usable turn chunks")
-                yield from chunks
-                return
+        local_cancel = threading.Event()
+        with self._active_lock:
+            self._active_cancels.add(local_cancel)
+        try:
+            with self._open_worker_request(worker, payload, accept_sse=True) as resp:
+                with self._active_lock:
+                    self._active_responses.add(resp)
+                try:
+                    content_type = (resp.headers.get("Content-Type") or "").lower()
+                    if "text/event-stream" not in content_type:
+                        if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                            raise TurnCancelledError("HybridRouterEngine turn cancelled")
+                        raw_body = resp.read().decode("utf-8", errors="replace").strip()
+                        if not raw_body:
+                            raise RuntimeError("remote worker returned empty body")
+                        data = json.loads(raw_body)
+                        if isinstance(data, Mapping) and data.get("cancelled") is True:
+                            raise TurnCancelledError("remote worker turn cancelled")
+                        chunks = self._parse_json_turn_chunks(data)
+                        if not chunks:
+                            raise RuntimeError("remote worker returned no usable turn chunks")
+                        yield from chunks
+                        return
 
-            saw_done = False
-            saw_meaningful = False
-            for raw_line in resp:
-                line = raw_line.decode("utf-8", errors="replace").strip()
-                if not line:
-                    continue
-                if line.startswith(":"):
-                    state["accepted"] = True
-                    state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
-                    self._notify_keepalive(
-                        worker_id=worker.worker_id,
-                        episode_id=req.episode_id,
-                        kind="comment",
-                        detail=line[1:].strip(),
-                        count=int(state["keepalive_count"]),
-                    )
-                    continue
-                if not line.startswith("data:"):
-                    continue
-                data_str = line[5:].strip()
-                if not data_str:
-                    continue
-                if data_str == "[DONE]":
-                    if not saw_done and saw_meaningful:
+                    saw_done = False
+                    saw_meaningful = False
+                    for raw_line in resp:
+                        if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                            try:
+                                resp.close()
+                            except Exception:
+                                pass
+                            raise TurnCancelledError("HybridRouterEngine turn cancelled")
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line:
+                            continue
+                        if line.startswith(":"):
+                            state["accepted"] = True
+                            state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
+                            self._notify_keepalive(
+                                worker_id=worker.worker_id,
+                                episode_id=req.episode_id,
+                                kind="comment",
+                                detail=line[1:].strip(),
+                                count=int(state["keepalive_count"]),
+                            )
+                            continue
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if not data_str:
+                            continue
+                        if data_str == "[DONE]":
+                            if not saw_done and saw_meaningful:
+                                yield TurnChunk(delta="", done=True)
+                                saw_done = True
+                            break
+                        parsed = json.loads(data_str)
+                        if not isinstance(parsed, Mapping):
+                            raise ValueError("remote SSE event payload must be a JSON object")
+                        if parsed.get("cancelled") is True:
+                            raise TurnCancelledError("remote worker turn cancelled")
+                        keepalive_info = self._extract_keepalive_event(parsed)
+                        if keepalive_info is not None:
+                            state["accepted"] = True
+                            state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
+                            self._notify_keepalive(
+                                worker_id=worker.worker_id,
+                                episode_id=req.episode_id,
+                                kind=str(keepalive_info["kind"]),
+                                detail=str(keepalive_info["detail"]),
+                                count=int(state["keepalive_count"]),
+                            )
+                            continue
+                        chunk = self._parse_sse_event_chunk(parsed)
+                        if chunk is None:
+                            continue
+                        saw_meaningful = True
+                        if chunk.done:
+                            saw_done = True
+                        yield chunk
+
+                    if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        raise TurnCancelledError("HybridRouterEngine turn cancelled")
+                    if not saw_meaningful:
+                        raise RuntimeError("remote worker SSE stream ended before producing output")
+                    if not saw_done:
                         yield TurnChunk(delta="", done=True)
-                        saw_done = True
-                    break
-                parsed = json.loads(data_str)
-                if not isinstance(parsed, Mapping):
-                    raise ValueError("remote SSE event payload must be a JSON object")
-                keepalive_info = self._extract_keepalive_event(parsed)
-                if keepalive_info is not None:
-                    state["accepted"] = True
-                    state["keepalive_count"] = int(state.get("keepalive_count", 0)) + 1
-                    self._notify_keepalive(
-                        worker_id=worker.worker_id,
-                        episode_id=req.episode_id,
-                        kind=str(keepalive_info["kind"]),
-                        detail=str(keepalive_info["detail"]),
-                        count=int(state["keepalive_count"]),
-                    )
-                    continue
-                chunk = self._parse_sse_event_chunk(parsed)
-                if chunk is None:
-                    continue
-                saw_meaningful = True
-                if chunk.done:
-                    saw_done = True
-                yield chunk
+                except TurnCancelledError:
+                    raise
+                except Exception:
+                    if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        raise TurnCancelledError("HybridRouterEngine turn cancelled") from None
+                    raise
+                finally:
+                    with self._active_lock:
+                        self._active_responses.discard(resp)
+        finally:
+            with self._active_lock:
+                self._active_cancels.discard(local_cancel)
 
-            if not saw_meaningful:
-                raise RuntimeError("remote worker SSE stream ended before producing output")
-            if not saw_done:
-                yield TurnChunk(delta="", done=True)
+    def cancel_active_turns(self) -> int:
+        """Cancel active remote SSE streams, notify online worker /node/cancel, and cancel cloud fallback."""
+        with self._active_lock:
+            cancels = list(self._active_cancels)
+            resps = list(self._active_responses)
+            self._active_responses.clear()
+        count = 0
+        for ev in cancels:
+            if not ev.is_set():
+                ev.set()
+                count += 1
+        for resp in resps:
+            try:
+                resp.close()
+                count = max(count, 1)
+            except Exception:
+                pass
+
+        worker = self._select_worker()
+        if worker is not None:
+            url = self._worker_cancel_url(worker)
+            req = urllib.request.Request(
+                url,
+                data=b"{}",
+                headers=self._build_headers(worker, accept_sse=False),
+                method="POST",
+            )
+            try:
+                opener = _NO_PROXY_OPENER if _is_loopback_url(url) else None
+                if opener is not None:
+                    with opener.open(req, timeout=self.connect_timeout_sec) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace").strip()
+                else:
+                    with urllib.request.urlopen(req, timeout=self.connect_timeout_sec) as resp:
+                        raw = resp.read().decode("utf-8", errors="replace").strip()
+                if raw:
+                    parsed = json.loads(raw)
+                    if isinstance(parsed, Mapping):
+                        count = max(count, int(parsed.get("cancelled", 0) or 0))
+            except Exception:
+                pass
+
+        fallback_cancel = getattr(self.cloud_fallback, "cancel_active_turns", None)
+        if callable(fallback_cancel):
+            try:
+                count += int(fallback_cancel() or 0)
+            except Exception:
+                pass
+        return count
 
     def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
         """Stream a turn according to route_mode ('auto', 'cloud', or 'local')."""
@@ -630,6 +748,8 @@ class HybridRouterEngine:
             if emitted_first_chunk:
                 return
             raise RuntimeError("remote worker yielded zero chunks")
+        except TurnCancelledError:
+            raise
         except Exception as exc:
             if emitted_first_chunk:
                 raise

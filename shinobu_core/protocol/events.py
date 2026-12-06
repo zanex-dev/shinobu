@@ -16,6 +16,7 @@ EventKindLiteral = Literal[
     "tool_call",
     "error",
     "done",
+    "cancelled",
 ]
 
 
@@ -29,6 +30,7 @@ class EventKind:
     TOOL_CALL: str = "tool_call"
     ERROR: str = "error"
     DONE: str = "done"
+    CANCELLED: str = "cancelled"
 
     ALL: Tuple[str, ...] = (
         STATE_CHANGED,
@@ -38,6 +40,7 @@ class EventKind:
         TOOL_CALL,
         ERROR,
         DONE,
+        CANCELLED,
     )
 
 

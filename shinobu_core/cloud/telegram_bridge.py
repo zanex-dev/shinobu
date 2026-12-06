@@ -40,7 +40,7 @@ import uuid
 
 logger = logging.getLogger(__name__)
 
-PROACTIVE_SOURCES: tuple[str, ...] = ("timemap", "presence", "briefing")
+PROACTIVE_SOURCES: tuple[str, ...] = ("timemap", "presence", "briefing", "task")
 
 
 def parse_quiet_hours(
@@ -699,6 +699,7 @@ class TelegramBotBridge:
     }
 
     _BOT_COMMANDS: tuple[dict[str, str], ...] = (
+        {"command": "stop", "description": "立即截断当前思考（可附新问题立即重思）"},
         {"command": "session", "description": "对话管理与归档面板"},
         {"command": "new", "description": "秒开新对话（快速归档旧对话）"},
         {"command": "sleep", "description": "整理记忆并归档当前对话"},
@@ -709,6 +710,7 @@ class TelegramBotBridge:
         {"command": "media", "description": "开关图片/音视频/文档接收"},
         {"command": "nodes", "description": "查看在线边缘/算力节点"},
         {"command": "remind", "description": "查看或新建定时提醒"},
+        {"command": "intel", "description": "获取开发情报简报（full 重看全部）"},
         {"command": "help", "description": "查看所有可用指令与用法"},
     )
 
@@ -728,6 +730,9 @@ class TelegramBotBridge:
         on_session: Callable[[], Any] | None = None,
         on_new_session: Callable[[], Any] | None = None,
         on_remind: Callable[[str | None, str | None], Any] | None = None,
+        on_cancel: Callable[[], Any] | None = None,
+        on_intel: Callable[[str], Any] | None = None,
+        max_chat_workers: int = 4,
         register_commands: bool = False,
         api_base: str = "https://api.telegram.org",
         poll_timeout_sec: int = 25,
@@ -773,6 +778,9 @@ class TelegramBotBridge:
         self._on_session = on_session
         self._on_new_session = on_new_session
         self._on_remind = on_remind
+        self._on_cancel = on_cancel
+        self._on_intel = on_intel
+        self._max_chat_workers = max(1, int(max_chat_workers))
         self._register_commands = bool(register_commands)
         self._api_base = str(api_base or "https://api.telegram.org").rstrip("/")
 
@@ -794,10 +802,12 @@ class TelegramBotBridge:
         self._offset: int = 0
         self._stop_event = threading.Event()
         self._poll_thread: threading.Thread | None = None
-        self._chat_queue: queue.Queue[tuple[str, list[dict[str, Any]]] | str | None] = (
-            queue.Queue()
-        )
+        self._chat_queue: queue.Queue[Any] = queue.Queue()
         self._chat_worker_thread: threading.Thread | None = None
+        self._chat_workers: list[threading.Thread] = []
+        self._active_chat_turns: int = 0
+        self._chat_seq: int = 0
+        self._cancel_epoch: int = 0
         self._approval_messages: dict[str, tuple[int, str]] = {}
 
         self._quiet_hours_spec: str = str(quiet_hours or "").strip()
@@ -1248,6 +1258,7 @@ class TelegramBotBridge:
         reply_markup: dict[str, Any] | None = None,
         parse_mode: str | None = None,
         disable_web_page_preview: bool = True,
+        reply_to_message_id: int | None = None,
     ) -> dict[str, Any]:
         """Send a plain-text message to the single allowlisted private chat."""
         parts = _split_long_text(str(text))
@@ -1260,6 +1271,9 @@ class TelegramBotBridge:
             }
             if parse_mode:
                 payload["parse_mode"] = parse_mode
+            if reply_to_message_id is not None and idx == 0:
+                payload["reply_to_message_id"] = int(reply_to_message_id)
+                payload["allow_sending_without_reply"] = True
             if reply_markup is not None and idx == len(parts) - 1:
                 payload["reply_markup"] = reply_markup
             last_resp = self._call_json_api("sendMessage", payload)
@@ -1272,10 +1286,10 @@ class TelegramBotBridge:
         """Push an eligible proactive bubble event to the allowlisted private chat.
 
         Only handles ``kind == "bubble"`` with ``payload.source`` in
-        ``("timemap", "presence", "briefing")``. Enforces:
+        ``("timemap", "presence", "briefing", "task")``. Enforces:
         - ``schedule_id`` once-only deduplication (when present),
         - quiet-hours suppression (default on for ``presence``/``briefing``,
-          default off for explicit ``timemap`` reminders unless ``respect_quiet=True``),
+          default off for ``timemap``/``task`` unless ``respect_quiet=True``),
         - per-``(source, label)`` anti-spam cooldown throttling.
         """
         if isinstance(event, Mapping):
@@ -1346,8 +1360,10 @@ class TelegramBotBridge:
 
         if source == "timemap" and not text.startswith("⏰"):
             formatted_text = f"⏰ {text}"
-        elif source == "briefing" and not text.startswith("☀️"):
+        elif source == "briefing" and not text.startswith(("☀️", "📡")):
             formatted_text = f"☀️ {text}"
+        elif source == "task" and not text.startswith(("📋", "✅", "⚠️", "❌")):
+            formatted_text = f"📋 {text}"
         else:
             formatted_text = text
 
@@ -1473,13 +1489,22 @@ class TelegramBotBridge:
             )
             return False
 
-    def push_voice(self, ogg_bytes: bytes, caption: str = "") -> dict[str, Any]:
+    def push_voice(
+        self,
+        ogg_bytes: bytes,
+        caption: str = "",
+        *,
+        reply_to_message_id: int | None = None,
+    ) -> dict[str, Any]:
         """Send an OGG Opus voice note via stdlib multipart/form-data sendVoice."""
         if not isinstance(ogg_bytes, (bytes, bytearray)) or len(ogg_bytes) == 0:
             raise ValueError("ogg_bytes must be non-empty bytes")
         fields: dict[str, str] = {"chat_id": self._allowed_chat_id_str}
         if caption:
             fields["caption"] = str(caption)
+        if reply_to_message_id is not None:
+            fields["reply_to_message_id"] = str(int(reply_to_message_id))
+            fields["allow_sending_without_reply"] = "true"
         return self._call_multipart_api(
             "sendVoice",
             fields=fields,
@@ -2160,9 +2185,14 @@ class TelegramBotBridge:
                 self._redact_text(str(exc)),
             )
 
-    def _safe_send_progress_ack(self, text: str) -> tuple[bool, int | None]:
+    def _safe_send_progress_ack(
+        self,
+        text: str,
+        *,
+        reply_to_message_id: int | None = None,
+    ) -> tuple[bool, int | None]:
         try:
-            resp = self.push_text(text)
+            resp = self.push_text(text, reply_to_message_id=reply_to_message_id)
             result = resp.get("result") if isinstance(resp, dict) else None
             raw_msg_id = result.get("message_id") if isinstance(result, dict) else None
             msg_id = (
@@ -2263,6 +2293,28 @@ class TelegramBotBridge:
             "reply": reply,
         }
 
+    def _handle_intel_command(self, args: str) -> dict[str, Any]:
+        mode = "full" if args.strip().lower() in ("full", "all") else ""
+        ok = False
+        if self._on_intel is None:
+            reply = "⚠️ 情报接口尚未配置。"
+        else:
+            try:
+                result = self._on_intel(mode)
+                if isinstance(result, Mapping):
+                    reply = str(result.get("text") or "暂无新增情报。")
+                    ok = bool(result.get("ok", True))
+                else:
+                    reply = str(result or "暂无新增情报。")
+                    ok = True
+            except Exception as exc:
+                reply = self._redact_text(f"⚠️ 获取情报失败：{exc}")
+        self.push_text(reply)
+        return {
+            "allowed": True, "handled": True, "action": "command_intel",
+            "ok": ok, "reply": reply,
+        }
+
     def _handle_help_command(self) -> dict[str, Any]:
         with self._state_lock:
             voice_state = "开启" if self._voice_enabled else "关闭"
@@ -2277,6 +2329,7 @@ class TelegramBotBridge:
                 "• /sleep — 整理记忆并归档当前对话",
                 "",
                 "🧠 大脑与思考",
+                "• /stop [新问题]（别名 /cancel、/abort、/interrupt）— 立即截断当前思考，附带文本时先截断再重思",
                 "• /brain [cloud|hybrid|local]（别名 /mode）— 查看或切换推理引擎",
                 "• /think [off|low|medium|high]（别名 /effort）— 查看或调整思考深度",
                 "",
@@ -2286,6 +2339,7 @@ class TelegramBotBridge:
                 f"• /media [on|off] — 开关图片/音视频/文档接收（当前：{media_state}）",
                 "",
                 "📡 运维与帮助",
+                "• /intel [full|all]（别名 /agy、/news）— 获取开发情报，full 重看全部",
                 "• /status — 查看系统、活跃引擎与待审批状态",
                 "• /nodes — 查看在线边缘 / 算力节点",
                 "• /help（别名 /commands）— 查看全部可用指令与用法",
@@ -2831,12 +2885,95 @@ class TelegramBotBridge:
                 return self._on_chat(text, attachments=atts)
         return self._on_chat(text)
 
+    def _handle_stop_command(
+        self,
+        args: str,
+        *,
+        async_chat: bool = False,
+        reply_to_message_id: int | None = None,
+    ) -> dict[str, Any]:
+        with self._state_lock:
+            self._cancel_epoch += 1
+            active_before = self._active_chat_turns
+            chat_queue = self._chat_queue
+        drained = 0
+        while True:
+            try:
+                item = chat_queue.get_nowait()
+                chat_queue.task_done()
+                if item is not None:
+                    drained += 1
+            except queue.Empty:
+                break
+
+        remote_cancelled = 0
+        if self._on_cancel is not None:
+            try:
+                res = self._on_cancel()
+                if isinstance(res, dict):
+                    remote_cancelled = int(res.get("cancelled", 0) or 0)
+                elif isinstance(res, int):
+                    remote_cancelled = res
+            except Exception as exc:
+                logger.warning("/stop on_cancel failed: %s", self._redact_text(str(exc)))
+
+        total_cancelled = max(active_before, remote_cancelled)
+        new_prompt = str(args or "").strip()
+        if new_prompt:
+            if async_chat:
+                self._enqueue_chat_turn(new_prompt, reply_to_message_id=reply_to_message_id)
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "command_stop_restart",
+                    "cancelled": total_cancelled,
+                    "drained": drained,
+                    "queued": True,
+                }
+            return self._execute_chat_turn(
+                new_prompt,
+                reply_to_message_id=reply_to_message_id,
+            )
+
+        if total_cancelled > 0 or drained > 0:
+            reply = f"⏹️ 已截断思考（运行中 {total_cancelled}，排队取消 {drained}）。"
+        else:
+            reply = "⏹️ 当前没有正在进行的思考。"
+        self.push_text(reply)
+        return {
+            "allowed": True,
+            "handled": True,
+            "action": "command_stop",
+            "cancelled": total_cancelled,
+            "drained": drained,
+            "reply": reply,
+        }
+
     def _execute_chat_turn(
         self,
         text: str,
         attachments: list[dict[str, Any]] | None = None,
+        *,
+        reply_to_message_id: int | None = None,
+        turn_epoch: int | None = None,
     ) -> dict[str, Any]:
         """Run a single chat turn with optional ACK-before-execute, progress heartbeat, typing, and TTS."""
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        with self._state_lock:
+            my_epoch = self._cancel_epoch if turn_epoch is None else int(turn_epoch)
+            if my_epoch < self._cancel_epoch:
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "chat_cancelled",
+                    "cancelled": True,
+                }
+            self._active_chat_turns += 1
+            self._chat_seq += 1
+            my_seq = self._chat_seq
+            was_concurrent = self._active_chat_turns > 1
+
         turn_started = time.monotonic()
         typing_stop: threading.Event | None = None
         typing_thread: threading.Thread | None = None
@@ -2848,73 +2985,19 @@ class TelegramBotBridge:
             "progress_updates": 0,
         }
 
-        if self._ack_before_execute:
-            sent, msg_id = self._safe_send_progress_ack(self._ack_text)
-            if sent:
-                progress_state["ack_sent"] = True
-                progress_state["ack_message_id"] = msg_id
+        def _is_stale_epoch() -> bool:
+            with self._state_lock:
+                return my_epoch < self._cancel_epoch
 
-        if self._typing_indicator:
-            self._safe_send_typing()
-            typing_stop = threading.Event()
-            refresh_sec = self._typing_refresh_sec
-
-            def _typing_loop() -> None:
-                assert typing_stop is not None
-                while not typing_stop.wait(refresh_sec):
-                    if self._stop_event.is_set():
-                        break
-                    self._safe_send_typing()
-
-            typing_thread = threading.Thread(
-                target=_typing_loop,
-                name="shinobu-tg-typing",
-                daemon=True,
-            )
-            typing_thread.start()
-
-        need_delayed_ack = (not progress_state["ack_sent"]) and self._ack_delay_sec > 0.0
-        need_heartbeat = self._progress_heartbeat_sec > 0.0
-        if need_delayed_ack or need_heartbeat:
-            progress_stop = threading.Event()
-            first_wait = self._ack_delay_sec if need_delayed_ack else self._progress_heartbeat_sec
-            heartbeat_interval = self._progress_heartbeat_sec
-
-            def _progress_loop() -> None:
-                assert progress_stop is not None
-                wait_sec = first_wait
-                while wait_sec > 0.0 and not progress_stop.wait(wait_sec):
-                    if self._stop_event.is_set():
-                        break
-                    elapsed_sec = max(1, int(round(time.monotonic() - turn_started)))
-                    if not progress_state["ack_sent"]:
-                        ack_msg = f"⏳ 任务处理中，仍在持续执行（已耗时 {elapsed_sec}s），请稍候…"
-                        sent_ok, msg_id = self._safe_send_progress_ack(ack_msg)
-                        if sent_ok:
-                            progress_state["ack_sent"] = True
-                            progress_state["ack_message_id"] = msg_id
-                    else:
-                        hb_msg = f"⏳ 仍在持续处理中（已耗时 {elapsed_sec}s），请稍候…"
-                        existing_id = progress_state.get("ack_message_id")
-                        if isinstance(existing_id, int):
-                            if self._safe_edit_progress_ack(existing_id, hb_msg):
-                                progress_state["progress_updates"] += 1
-                        else:
-                            sent_ok, msg_id = self._safe_send_progress_ack(hb_msg)
-                            if sent_ok:
-                                progress_state["ack_message_id"] = msg_id
-                                progress_state["progress_updates"] += 1
-                    self._safe_send_typing()
-                    if heartbeat_interval <= 0.0:
-                        break
-                    wait_sec = heartbeat_interval
-
-            progress_thread = threading.Thread(
-                target=_progress_loop,
-                name="shinobu-tg-progress",
-                daemon=True,
-            )
-            progress_thread.start()
+        def _should_quote() -> bool:
+            if reply_to_message_id is None:
+                return False
+            with self._state_lock:
+                return bool(
+                    was_concurrent
+                    or self._active_chat_turns > 1
+                    or self._chat_seq > my_seq
+                )
 
         def _stop_background_indicators() -> None:
             nonlocal typing_stop, typing_thread, progress_stop, progress_thread
@@ -2931,55 +3014,164 @@ class TelegramBotBridge:
             typing_stop = None
             typing_thread = None
 
-        try:
-            reply_raw = self._invoke_on_chat(text, attachments=attachments)
-        except Exception as exc:
+        def _finish_cancelled() -> dict[str, Any]:
             _stop_background_indicators()
-            redacted = self._redact_text(str(exc)).strip() or type(exc).__name__
-            logger.exception("Telegram chat handler failed: %s", redacted)
-            try:
-                self.push_text(self._format_chat_error_notice(redacted))
-            except Exception:
-                pass
+            ack_id = progress_state.get("ack_message_id")
+            if isinstance(ack_id, int):
+                self._safe_edit_progress_ack(ack_id, "⏹️ 思考已被手动截断")
             return {
                 "allowed": True,
                 "handled": True,
-                "action": "chat_error",
-                "error": redacted[:240],
+                "action": "chat_cancelled",
+                "cancelled": True,
             }
-        finally:
-            _stop_background_indicators()
-        reply_text = _coerce_text(reply_raw)
-        self.push_text(reply_text)
 
-        voice_sent = False
-        if self.voice_enabled and self._on_tts is not None and reply_text.strip():
+        try:
+            if self._ack_before_execute:
+                ack_quote = reply_to_message_id if _should_quote() else None
+                sent, msg_id = self._safe_send_progress_ack(
+                    self._ack_text,
+                    reply_to_message_id=ack_quote,
+                )
+                if sent:
+                    progress_state["ack_sent"] = True
+                    progress_state["ack_message_id"] = msg_id
+
+            if self._typing_indicator:
+                self._safe_send_typing()
+                typing_stop = threading.Event()
+                refresh_sec = self._typing_refresh_sec
+
+                def _typing_loop() -> None:
+                    assert typing_stop is not None
+                    while not typing_stop.wait(refresh_sec):
+                        if self._stop_event.is_set() or _is_stale_epoch():
+                            break
+                        self._safe_send_typing()
+
+                typing_thread = threading.Thread(
+                    target=_typing_loop,
+                    name="shinobu-tg-typing",
+                    daemon=True,
+                )
+                typing_thread.start()
+
+            need_delayed_ack = (not progress_state["ack_sent"]) and self._ack_delay_sec > 0.0
+            need_heartbeat = self._progress_heartbeat_sec > 0.0
+            if need_delayed_ack or need_heartbeat:
+                progress_stop = threading.Event()
+                first_wait = self._ack_delay_sec if need_delayed_ack else self._progress_heartbeat_sec
+                heartbeat_interval = self._progress_heartbeat_sec
+
+                def _progress_loop() -> None:
+                    assert progress_stop is not None
+                    wait_sec = first_wait
+                    while wait_sec > 0.0 and not progress_stop.wait(wait_sec):
+                        if self._stop_event.is_set() or _is_stale_epoch():
+                            break
+                        elapsed_sec = max(1, int(round(time.monotonic() - turn_started)))
+                        if not progress_state["ack_sent"]:
+                            ack_msg = f"⏳ 任务处理中，仍在持续执行（已耗时 {elapsed_sec}s），请稍候…"
+                            ack_quote = reply_to_message_id if _should_quote() else None
+                            sent_ok, msg_id = self._safe_send_progress_ack(
+                                ack_msg,
+                                reply_to_message_id=ack_quote,
+                            )
+                            if sent_ok:
+                                progress_state["ack_sent"] = True
+                                progress_state["ack_message_id"] = msg_id
+                        else:
+                            hb_msg = f"⏳ 仍在持续处理中（已耗时 {elapsed_sec}s），请稍候…"
+                            existing_id = progress_state.get("ack_message_id")
+                            if isinstance(existing_id, int):
+                                if self._safe_edit_progress_ack(existing_id, hb_msg):
+                                    progress_state["progress_updates"] += 1
+                            else:
+                                ack_quote = reply_to_message_id if _should_quote() else None
+                                sent_ok, msg_id = self._safe_send_progress_ack(
+                                    hb_msg,
+                                    reply_to_message_id=ack_quote,
+                                )
+                                if sent_ok:
+                                    progress_state["ack_message_id"] = msg_id
+                                    progress_state["progress_updates"] += 1
+                        self._safe_send_typing()
+                        if heartbeat_interval <= 0.0:
+                            break
+                        wait_sec = heartbeat_interval
+
+                progress_thread = threading.Thread(
+                    target=_progress_loop,
+                    name="shinobu-tg-progress",
+                    daemon=True,
+                )
+                progress_thread.start()
+
             try:
-                ogg_bytes = self._on_tts(reply_text)
-                if isinstance(ogg_bytes, (bytes, bytearray)) and len(ogg_bytes) > 0:
-                    self.push_voice(bytes(ogg_bytes))
-                    voice_sent = True
+                reply_raw = self._invoke_on_chat(text, attachments=attachments)
+            except TurnCancelledError:
+                return _finish_cancelled()
             except Exception as exc:
-                logger.warning("TTS synthesis or sendVoice failed: %s", exc)
+                if _is_stale_epoch():
+                    return _finish_cancelled()
+                _stop_background_indicators()
+                redacted = self._redact_text(str(exc)).strip() or type(exc).__name__
+                logger.exception("Telegram chat handler failed: %s", redacted)
+                try:
+                    quote_id = reply_to_message_id if _should_quote() else None
+                    self.push_text(
+                        self._format_chat_error_notice(redacted),
+                        reply_to_message_id=quote_id,
+                    )
+                except Exception:
+                    pass
+                return {
+                    "allowed": True,
+                    "handled": True,
+                    "action": "chat_error",
+                    "error": redacted[:240],
+                }
+            finally:
+                _stop_background_indicators()
 
-        result: dict[str, Any] = {
-            "allowed": True,
-            "handled": True,
-            "action": "chat",
-            "reply": reply_text,
-            "voice_sent": voice_sent,
-        }
-        if attachments:
-            result["attachments_count"] = len(attachments)
-        if progress_state["ack_sent"]:
-            result["ack_sent"] = True
-        if progress_state["progress_updates"] > 0:
-            result["progress_updates"] = int(progress_state["progress_updates"])
-        return result
+            if _is_stale_epoch():
+                return _finish_cancelled()
+
+            quote_id = reply_to_message_id if _should_quote() else None
+            reply_text = _coerce_text(reply_raw)
+            self.push_text(reply_text, reply_to_message_id=quote_id)
+
+            voice_sent = False
+            if self.voice_enabled and self._on_tts is not None and reply_text.strip():
+                try:
+                    ogg_bytes = self._on_tts(reply_text)
+                    if isinstance(ogg_bytes, (bytes, bytearray)) and len(ogg_bytes) > 0:
+                        self.push_voice(bytes(ogg_bytes), reply_to_message_id=quote_id)
+                        voice_sent = True
+                except Exception as exc:
+                    logger.warning("TTS synthesis or sendVoice failed: %s", exc)
+
+            result: dict[str, Any] = {
+                "allowed": True,
+                "handled": True,
+                "action": "chat",
+                "reply": reply_text,
+                "voice_sent": voice_sent,
+            }
+            if attachments:
+                result["attachments_count"] = len(attachments)
+            if progress_state["ack_sent"]:
+                result["ack_sent"] = True
+            if progress_state["progress_updates"] > 0:
+                result["progress_updates"] = int(progress_state["progress_updates"])
+            return result
+        finally:
+            with self._state_lock:
+                self._active_chat_turns = max(0, self._active_chat_turns - 1)
 
     def _chat_worker_loop(
         self,
-        chat_queue: queue.Queue[tuple[str, list[dict[str, Any]]] | str | None],
+        chat_queue: queue.Queue[Any],
     ) -> None:
         while not self._stop_event.is_set():
             try:
@@ -2990,8 +3182,17 @@ class TelegramBotBridge:
                 if item is None or self._stop_event.is_set():
                     break
                 if isinstance(item, tuple):
-                    item_text, item_attachments = item
-                    self._execute_chat_turn(item_text, attachments=item_attachments)
+                    if len(item) == 4:
+                        item_text, item_attachments, item_msg_id, item_epoch = item
+                        self._execute_chat_turn(
+                            item_text,
+                            attachments=item_attachments,
+                            reply_to_message_id=item_msg_id,
+                            turn_epoch=item_epoch,
+                        )
+                    else:
+                        item_text, item_attachments = item
+                        self._execute_chat_turn(item_text, attachments=item_attachments)
                 else:
                     self._execute_chat_turn(item)
             except Exception as exc:
@@ -3002,25 +3203,33 @@ class TelegramBotBridge:
             finally:
                 chat_queue.task_done()
 
+    def _ensure_chat_workers_locked(self) -> None:
+        self._chat_workers = [w for w in self._chat_workers if w.is_alive()]
+        needed = self._max_chat_workers - len(self._chat_workers)
+        for idx in range(needed):
+            worker = threading.Thread(
+                target=self._chat_worker_loop,
+                args=(self._chat_queue,),
+                name=f"shinobu-telegram-chat-worker-{len(self._chat_workers) + idx + 1}",
+                daemon=True,
+            )
+            self._chat_workers.append(worker)
+            worker.start()
+        self._chat_worker_thread = self._chat_workers[0] if self._chat_workers else None
+
     def _enqueue_chat_turn(
         self,
         text: str,
         attachments: list[dict[str, Any]] | None = None,
+        *,
+        reply_to_message_id: int | None = None,
     ) -> None:
         with self._state_lock:
-            if (
-                self._chat_worker_thread is None
-                or not self._chat_worker_thread.is_alive()
-            ):
-                worker = threading.Thread(
-                    target=self._chat_worker_loop,
-                    args=(self._chat_queue,),
-                    name="shinobu-telegram-chat-worker",
-                    daemon=True,
-                )
-                self._chat_worker_thread = worker
-                worker.start()
-            self._chat_queue.put((text, list(attachments) if attachments else []))
+            self._ensure_chat_workers_locked()
+            epoch = self._cancel_epoch
+            self._chat_queue.put(
+                (text, list(attachments) if attachments else [], reply_to_message_id, epoch)
+            )
 
     def handle_update(
         self,
@@ -3073,6 +3282,12 @@ class TelegramBotBridge:
                 "reason": update_key or "no_message",
             }
 
+        raw_msg_id = msg.get("message_id")
+        incoming_msg_id = (
+            raw_msg_id
+            if isinstance(raw_msg_id, int) and not isinstance(raw_msg_id, bool)
+            else None
+        )
         raw_text = msg.get("text")
         text = raw_text.strip() if isinstance(raw_text, str) else ""
         media_specs = _extract_media_specs(msg) if self.media_enabled else []
@@ -3150,8 +3365,18 @@ class TelegramBotBridge:
             if cmd in ("/remind", "/reminders"):
                 return self._handle_remind_command(args)
 
+            if cmd in ("/stop", "/cancel", "/abort", "/interrupt"):
+                return self._handle_stop_command(
+                    args,
+                    async_chat=async_chat,
+                    reply_to_message_id=incoming_msg_id,
+                )
+
             if cmd in ("/help", "/commands"):
                 return self._handle_help_command()
+
+            if cmd in ("/intel", "/agy", "/news"):
+                return self._handle_intel_command(args)
 
         attachments: list[dict[str, Any]] = []
         chat_text = text
@@ -3198,7 +3423,11 @@ class TelegramBotBridge:
                 }
 
         if async_chat:
-            self._enqueue_chat_turn(chat_text, attachments=attachments)
+            self._enqueue_chat_turn(
+                chat_text,
+                attachments=attachments,
+                reply_to_message_id=incoming_msg_id,
+            )
             queued_res: dict[str, Any] = {
                 "allowed": True,
                 "handled": True,
@@ -3209,7 +3438,11 @@ class TelegramBotBridge:
                 queued_res["attachments_count"] = len(attachments)
             return queued_res
 
-        return self._execute_chat_turn(chat_text, attachments=attachments)
+        return self._execute_chat_turn(
+            chat_text,
+            attachments=attachments,
+            reply_to_message_id=incoming_msg_id,
+        )
 
     def poll_once(
         self,
@@ -3306,19 +3539,9 @@ class TelegramBotBridge:
             if self._register_commands:
                 self.register_bot_commands()
             self._stop_event.clear()
-            if (
-                self._chat_worker_thread is None
-                or not self._chat_worker_thread.is_alive()
-            ):
+            if not any(w.is_alive() for w in self._chat_workers):
                 self._chat_queue = queue.Queue()
-                chat_worker = threading.Thread(
-                    target=self._chat_worker_loop,
-                    args=(self._chat_queue,),
-                    name="shinobu-telegram-chat-worker",
-                    daemon=True,
-                )
-                self._chat_worker_thread = chat_worker
-                chat_worker.start()
+            self._ensure_chat_workers_locked()
             thread = threading.Thread(
                 target=self._polling_loop,
                 name="shinobu-telegram-poller",
@@ -3333,16 +3556,17 @@ class TelegramBotBridge:
         self._stop_event.set()
         with self._state_lock:
             poll_thread = self._poll_thread
-            chat_thread = self._chat_worker_thread
+            chat_workers = list(self._chat_workers)
             chat_queue = self._chat_queue
-        try:
-            chat_queue.put_nowait(None)
-        except Exception:
-            pass
+        for _ in range(max(1, len(chat_workers))):
+            try:
+                chat_queue.put_nowait(None)
+            except Exception:
+                pass
 
         deadline = time.monotonic() + max(0.0, float(timeout))
         current = threading.current_thread()
-        for thread in (poll_thread, chat_thread):
+        for thread in [poll_thread, *chat_workers]:
             if thread is not None and thread is not current:
                 remaining = max(0.0, deadline - time.monotonic())
                 thread.join(timeout=remaining)
@@ -3352,10 +3576,8 @@ class TelegramBotBridge:
                 poll_thread is None or not poll_thread.is_alive()
             ):
                 self._poll_thread = None
-            if self._chat_worker_thread is chat_thread and (
-                chat_thread is None or not chat_thread.is_alive()
-            ):
-                self._chat_worker_thread = None
+            self._chat_workers = [w for w in self._chat_workers if w.is_alive()]
+            self._chat_worker_thread = self._chat_workers[0] if self._chat_workers else None
 
 
 __all__ = [

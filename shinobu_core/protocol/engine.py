@@ -97,6 +97,10 @@ class ToolSpec:
         }
 
 
+class TurnCancelledError(RuntimeError):
+    """Raised when an in-flight engine turn is explicitly cancelled."""
+
+
 @dataclass(slots=True)
 class TurnRequest:
     """Normalized single-turn inference request sent to an `EngineAdapter`."""
@@ -108,6 +112,8 @@ class TurnRequest:
     tools: list[ToolSpec] = field(default_factory=list)
     reasoning_effort: str = ""
     attachments: Sequence[MediaAttachment] = ()
+    ephemeral: bool = False
+    cancel_event: Any = None
 
 
 @dataclass(slots=True)
@@ -135,6 +141,7 @@ __all__ = [
     "EngineAdapter",
     "MediaAttachment",
     "ToolSpec",
+    "TurnCancelledError",
     "TurnChunk",
     "TurnRequest",
 ]

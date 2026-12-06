@@ -20,7 +20,19 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
 from shinobu_core.engines.openai_compat import normalize_reasoning_effort
-from shinobu_core.protocol.engine import ToolSpec, TurnChunk, TurnRequest
+from shinobu_core.protocol.engine import ToolSpec, TurnCancelledError, TurnChunk, TurnRequest
+
+
+def _is_cancel_set(cancel_event: Any) -> bool:
+    if cancel_event is None:
+        return False
+    is_set = getattr(cancel_event, "is_set", None)
+    if callable(is_set):
+        try:
+            return bool(is_set())
+        except Exception:
+            return False
+    return bool(cancel_event)
 
 _VALID_SDK_MODES = ("gemini", "openai_local", "litert")
 
@@ -667,7 +679,12 @@ class AgySdkEngine:
         *,
         use_persistence: bool,
     ) -> None:
-        can_persist = self._can_persist_conversations(use_persistence)
+        can_persist = self._can_persist_conversations(use_persistence) and not bool(
+            getattr(req, "ephemeral", False)
+        )
+        cancel_event = getattr(req, "cancel_event", None)
+        if _is_cancel_set(cancel_event):
+            raise TurnCancelledError("AgySdkEngine turn cancelled before start")
         has_persisted = bool(can_persist and req.episode_id and req.episode_id in self._episode_conversations)
         media_footer = ""
         if req.attachments:
@@ -684,6 +701,8 @@ class AgySdkEngine:
         agent_cls = sdk.Agent
 
         async with agent_cls(config) as agent:
+            if _is_cancel_set(cancel_event):
+                raise TurnCancelledError("AgySdkEngine turn cancelled")
             response = await agent.chat(prompt)
 
             if can_persist and req.episode_id:
@@ -699,18 +718,24 @@ class AgySdkEngine:
                     stream_obj = await stream_obj
                 if hasattr(stream_obj, "__aiter__"):
                     async for piece in stream_obj:
+                        if _is_cancel_set(cancel_event):
+                            raise TurnCancelledError("AgySdkEngine turn cancelled")
                         delta = _extract_chunk_text(piece)
                         if delta:
                             emitted_any = True
                             emit_queue.put(TurnChunk(delta=delta))
                 else:
                     for piece in stream_obj:
+                        if _is_cancel_set(cancel_event):
+                            raise TurnCancelledError("AgySdkEngine turn cancelled")
                         delta = _extract_chunk_text(piece)
                         if delta:
                             emitted_any = True
                             emit_queue.put(TurnChunk(delta=delta))
             elif hasattr(response, "__aiter__"):
                 async for piece in response:
+                    if _is_cancel_set(cancel_event):
+                        raise TurnCancelledError("AgySdkEngine turn cancelled")
                     delta = _extract_chunk_text(piece)
                     if delta:
                         emitted_any = True
@@ -754,8 +779,21 @@ class AgySdkEngine:
             emit_queue.put(TurnChunk(delta="", tool_calls=[], usage=usage, done=True))
 
     def _stream_with_config(self, req: TurnRequest, *, use_persistence: bool) -> Iterator[TurnChunk]:
+        effective_persistence = use_persistence and not bool(getattr(req, "ephemeral", False))
+        cancel_event = getattr(req, "cancel_event", None)
+        if _is_cancel_set(cancel_event):
+            raise TurnCancelledError("AgySdkEngine turn cancelled before start")
+        local_cancel = threading.Event()
+        active_lock = getattr(self, "_sdk_cancel_lock", None)
+        if active_lock is None:
+            active_lock = threading.Lock()
+            self._sdk_cancel_lock = active_lock
+            self._sdk_active_cancels: set[threading.Event] = set()
+        with active_lock:
+            self._sdk_active_cancels.add(local_cancel)
+
         sdk, types_mod = self._load_sdk()
-        config = self._build_config(sdk, types_mod, req, use_persistence=use_persistence)
+        config = self._build_config(sdk, types_mod, req, use_persistence=effective_persistence)
         emit_queue: queue.Queue[TurnChunk | Exception | None] = queue.Queue()
 
         def _worker() -> None:
@@ -766,7 +804,7 @@ class AgySdkEngine:
                         config,
                         req,
                         emit_queue,
-                        use_persistence=use_persistence,
+                        use_persistence=effective_persistence,
                     )
                 )
             except Exception as exc:
@@ -779,17 +817,40 @@ class AgySdkEngine:
 
         try:
             while True:
-                item = emit_queue.get()
+                if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                    raise TurnCancelledError("AgySdkEngine turn cancelled")
+                try:
+                    item = emit_queue.get(timeout=0.05)
+                except queue.Empty:
+                    continue
                 if item is None:
                     break
                 if isinstance(item, Exception):
                     raise item
                 yield item
         finally:
-            thread.join(timeout=5.0)
+            with active_lock:
+                self._sdk_active_cancels.discard(local_cancel)
+            thread.join(timeout=1.0 if (local_cancel.is_set() or _is_cancel_set(cancel_event)) else 5.0)
 
     def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
-        yield from self._stream_with_config(req, use_persistence=True)
+        yield from self._stream_with_config(
+            req,
+            use_persistence=not bool(getattr(req, "ephemeral", False)),
+        )
+
+    def cancel_active_turns(self) -> int:
+        active_lock = getattr(self, "_sdk_cancel_lock", None)
+        if active_lock is None:
+            return 0
+        with active_lock:
+            events = list(getattr(self, "_sdk_active_cancels", ()))
+        count = 0
+        for ev in events:
+            if not ev.is_set():
+                ev.set()
+                count += 1
+        return count
 
     def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
         req = TurnRequest(
@@ -1147,6 +1208,7 @@ class AgyCliEngine:
         model: str | None = None,
         effort: str | None = None,
         agent_mode: str | None = None,
+        project: str | None = None,
         persistent: bool = False,
         session_map_path: str | None = None,
         timeout: float = 600.0,
@@ -1169,6 +1231,7 @@ class AgyCliEngine:
         self.agent_mode: str | None = (
             str(agent_mode).strip() or None if agent_mode is not None else None
         )
+        self.project: str | None = (str(project).strip() or None) if project is not None else None
         self.persistent: bool = bool(persistent)
         self.session_map_path: str | None = (
             str(session_map_path) if session_map_path is not None else None
@@ -1226,6 +1289,8 @@ class AgyCliEngine:
         self._persistent_seeded: bool = False
         self._persistent_stderr_buf: list[str] = []
         self._persistent_stderr_thread: threading.Thread | None = None
+        self._active_single_procs: set[subprocess.Popen[str]] = set()
+        self._active_cancel_events: set[threading.Event] = set()
 
     @property
     def reasoning_effort(self) -> str:
@@ -1418,7 +1483,12 @@ class AgyCliEngine:
         return _format_staged_media_footer(staged)
 
     def _build_command(self, resolved_binary: str, req: TurnRequest) -> list[str]:
-        saved_conv_id = self._episode_conversations.get(req.episode_id) if req.episode_id else None
+        is_ephemeral = bool(getattr(req, "ephemeral", False))
+        saved_conv_id = (
+            None
+            if is_ephemeral
+            else (self._episode_conversations.get(req.episode_id) if req.episode_id else None)
+        )
         has_persisted = bool(saved_conv_id)
         synced_tail = self._get_synced_tail(req.episode_id) if has_persisted else None
         media_footer = self._stage_request_attachments(req)
@@ -1451,6 +1521,8 @@ class AgyCliEngine:
             cmd.extend(["--settings", self.settings])
         if saved_conv_id:
             cmd.extend(["--conversation", saved_conv_id])
+        elif self.project:
+            cmd.extend(["--project", self.project])
         if self.extra_args:
             cmd.extend(self.extra_args)
         return cmd
@@ -1485,6 +1557,8 @@ class AgyCliEngine:
             cmd.extend(["--settings", self.settings])
         if saved_conv_id:
             cmd.extend(["--conversation", saved_conv_id])
+        elif self.project:
+            cmd.extend(["--project", self.project])
         if self.extra_args:
             cmd.extend(self.extra_args)
         return cmd
@@ -1765,7 +1839,7 @@ class AgyCliEngine:
             return None, False
 
         attempt_state["saw_activity"] = True
-        if req.episode_id:
+        if req.episode_id and not bool(getattr(req, "ephemeral", False)):
             captured_conv_id = _extract_cli_conversation_id(event)
             if captured_conv_id:
                 self._record_conversation_id(req.episode_id, captured_conv_id)
@@ -1875,12 +1949,88 @@ class AgyCliEngine:
             return delta_text, is_terminal
         return None, is_terminal
 
+    def _start_cancel_watcher(
+        self,
+        req_cancel_event: Any,
+        local_cancel: threading.Event,
+        on_cancel: Callable[[], None],
+    ) -> tuple[threading.Event, threading.Thread]:
+        done_event = threading.Event()
+
+        def _watch() -> None:
+            while not done_event.is_set():
+                if local_cancel.is_set() or _is_cancel_set(req_cancel_event):
+                    try:
+                        on_cancel()
+                    except Exception:
+                        pass
+                    return
+                done_event.wait(0.02)
+
+        t = threading.Thread(target=_watch, daemon=True)
+        t.start()
+        return done_event, t
+
+    def _kill_process_tree(self, proc: subprocess.Popen[str]) -> None:
+        try:
+            if proc.poll() is not None:
+                return
+            if os.name == "nt":
+                try:
+                    subprocess.run(
+                        ["taskkill", "/F", "/T", "/PID", str(proc.pid)],
+                        stdout=subprocess.DEVNULL,
+                        stderr=subprocess.DEVNULL,
+                        timeout=2.0,
+                        check=False,
+                        **self._popen_platform_kwargs(),
+                    )
+                except Exception:
+                    pass
+            if proc.poll() is None:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=0.5)
+                except Exception:
+                    try:
+                        proc.kill()
+                    except Exception:
+                        pass
+        except Exception:
+            pass
+
+    def cancel_active_turns(self) -> int:
+        """Terminate persistent and all active single-attempt CLI processes."""
+        with self._proc_lock:
+            cancel_events = list(self._active_cancel_events)
+            single_procs = list(self._active_single_procs)
+            persistent_proc = self._persistent_proc
+        cancelled = 0
+        for ev in cancel_events:
+            if not ev.is_set():
+                ev.set()
+                cancelled += 1
+        if persistent_proc is not None and persistent_proc.poll() is None:
+            self._kill_process_tree(persistent_proc)
+            self._reset_persistent_process(persistent_proc, wait_timeout=0.5, close_streams=False)
+            cancelled = max(cancelled, 1)
+        for proc in single_procs:
+            if proc.poll() is None:
+                self._kill_process_tree(proc)
+                cancelled = max(cancelled, 1)
+        return cancelled
+
     def _stream_single_attempt(
         self,
         resolved_binary: str,
         req: TurnRequest,
         attempt_state: dict[str, bool],
     ) -> Iterator[TurnChunk]:
+        cancel_event = getattr(req, "cancel_event", None)
+        if _is_cancel_set(cancel_event):
+            attempt_state["cancelled"] = True
+            raise TurnCancelledError("agy CLI turn cancelled before start")
+
         cmd = self._build_command(resolved_binary, req)
         proc = subprocess.Popen(
             cmd,
@@ -1892,26 +2042,26 @@ class AgyCliEngine:
             cwd=self.cwd,
             **self._popen_platform_kwargs(),
         )
+        local_cancel = threading.Event()
+        with self._proc_lock:
+            self._active_single_procs.add(proc)
+            self._active_cancel_events.add(local_cancel)
         stderr_buf, stderr_thread = self._start_stderr_drainer(proc)
 
         usage_holder: dict[str, Any] = {"usage": None}
         collected_tool_calls: list[dict[str, Any]] = []
         reply_parts: list[str] = []
 
+        def _kill_proc_now() -> None:
+            self._kill_process_tree(proc)
+
         def _on_timeout(_reason: str) -> None:
             attempt_state["timed_out"] = True
-            try:
-                if proc.poll() is None:
-                    proc.terminate()
-                    try:
-                        proc.wait(timeout=0.5)
-                    except Exception:
-                        try:
-                            proc.kill()
-                        except Exception:
-                            pass
-            except Exception:
-                pass
+            _kill_proc_now()
+
+        def _on_cancel() -> None:
+            attempt_state["cancelled"] = True
+            _kill_proc_now()
 
         watchdog = _ActivityWatchdog(
             self.timeout,
@@ -1919,11 +2069,19 @@ class AgyCliEngine:
             max_timeout=self.max_turn_timeout,
         )
         watchdog.start()
+        cancel_done, _cancel_thread = self._start_cancel_watcher(
+            cancel_event,
+            local_cancel,
+            _on_cancel,
+        )
 
         try:
             assert proc.stdout is not None
             try:
                 for raw_line in proc.stdout:
+                    if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        attempt_state["cancelled"] = True
+                        raise TurnCancelledError("agy CLI turn cancelled")
                     if watchdog.timed_out:
                         attempt_state["timed_out"] = True
                         raise RuntimeError(self._format_timeout_error(watchdog.reason))
@@ -1942,11 +2100,20 @@ class AgyCliEngine:
                     if delta_text:
                         reply_parts.append(delta_text)
                         yield TurnChunk(delta=delta_text)
+            except TurnCancelledError:
+                raise
             except (ValueError, OSError, RuntimeError):
+                if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                    attempt_state["cancelled"] = True
+                    raise TurnCancelledError("agy CLI turn cancelled") from None
                 if watchdog.timed_out:
                     attempt_state["timed_out"] = True
                     raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                 raise
+
+            if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                attempt_state["cancelled"] = True
+                raise TurnCancelledError("agy CLI turn cancelled")
 
             if watchdog.timed_out:
                 attempt_state["timed_out"] = True
@@ -1958,6 +2125,10 @@ class AgyCliEngine:
                 watchdog.mark_timed_out("idle")
                 attempt_state["timed_out"] = True
                 raise RuntimeError(self._format_timeout_error("idle")) from None
+
+            if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                attempt_state["cancelled"] = True
+                raise TurnCancelledError("agy CLI turn cancelled")
 
             if watchdog.timed_out:
                 attempt_state["timed_out"] = True
@@ -1974,6 +2145,10 @@ class AgyCliEngine:
                     pass
             stderr_text = "".join(stderr_buf).strip()
 
+            if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                attempt_state["cancelled"] = True
+                raise TurnCancelledError("agy CLI turn cancelled")
+
             if watchdog.timed_out:
                 attempt_state["timed_out"] = True
                 raise RuntimeError(self._format_timeout_error(watchdog.reason))
@@ -1984,7 +2159,7 @@ class AgyCliEngine:
                 )
 
             reply_text = "".join(reply_parts).strip()
-            if req.episode_id and reply_text:
+            if req.episode_id and reply_text and not bool(getattr(req, "ephemeral", False)):
                 self._record_synced_tail(req.episode_id, req.history, req.user_text, reply_text)
 
             yield TurnChunk(
@@ -1994,7 +2169,11 @@ class AgyCliEngine:
                 done=True,
             )
         finally:
+            cancel_done.set()
             watchdog.cancel()
+            with self._proc_lock:
+                self._active_single_procs.discard(proc)
+                self._active_cancel_events.discard(local_cancel)
             self._terminate_process(proc, stderr_thread=stderr_thread)
 
     def _stream_persistent_attempt(
@@ -2036,9 +2215,20 @@ class AgyCliEngine:
             collected_tool_calls: list[dict[str, Any]] = []
             reply_parts: list[str] = []
             turn_completed = False
+            cancel_event = getattr(req, "cancel_event", None)
+            if _is_cancel_set(cancel_event):
+                attempt_state["cancelled"] = True
+                raise TurnCancelledError("agy CLI persistent turn cancelled before start")
+            local_cancel = threading.Event()
+            with self._proc_lock:
+                self._active_cancel_events.add(local_cancel)
 
             def _on_timeout(_reason: str) -> None:
                 attempt_state["timed_out"] = True
+                self._reset_persistent_process(proc, wait_timeout=0.5, close_streams=False)
+
+            def _on_cancel() -> None:
+                attempt_state["cancelled"] = True
                 self._reset_persistent_process(proc, wait_timeout=0.5, close_streams=False)
 
             watchdog = _ActivityWatchdog(
@@ -2047,6 +2237,11 @@ class AgyCliEngine:
                 max_timeout=self.max_turn_timeout,
             )
             watchdog.start()
+            cancel_done, _cancel_thread = self._start_cancel_watcher(
+                cancel_event,
+                local_cancel,
+                _on_cancel,
+            )
 
             try:
                 if proc.stdin is None or proc.stdout is None:
@@ -2058,6 +2253,9 @@ class AgyCliEngine:
                     proc.stdin.flush()
                 except (BrokenPipeError, OSError, ValueError) as exc:
                     stderr_text = self._reset_persistent_process(proc)
+                    if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        attempt_state["cancelled"] = True
+                        raise TurnCancelledError("agy CLI persistent turn cancelled") from None
                     if watchdog.timed_out:
                         attempt_state["timed_out"] = True
                         raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
@@ -2065,6 +2263,9 @@ class AgyCliEngine:
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
                 except RuntimeError:
+                    if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        attempt_state["cancelled"] = True
+                        raise TurnCancelledError("agy CLI persistent turn cancelled") from None
                     if watchdog.timed_out:
                         attempt_state["timed_out"] = True
                         raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
@@ -2073,6 +2274,9 @@ class AgyCliEngine:
                 try:
                     while True:
                         raw_line = proc.stdout.readline()
+                        if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                            attempt_state["cancelled"] = True
+                            raise TurnCancelledError("agy CLI persistent turn cancelled")
                         if watchdog.timed_out:
                             attempt_state["timed_out"] = True
                             raise RuntimeError(self._format_timeout_error(watchdog.reason))
@@ -2084,6 +2288,9 @@ class AgyCliEngine:
                                     pass
                             returncode = proc.poll()
                             stderr_text = self._reset_persistent_process(proc)
+                            if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                                attempt_state["cancelled"] = True
+                                raise TurnCancelledError("agy CLI persistent turn cancelled")
                             if watchdog.timed_out:
                                 attempt_state["timed_out"] = True
                                 raise RuntimeError(self._format_timeout_error(watchdog.reason))
@@ -2118,7 +2325,12 @@ class AgyCliEngine:
                             yield TurnChunk(delta=delta_text)
                         if is_terminal:
                             break
+                except TurnCancelledError:
+                    raise
                 except (ValueError, OSError) as exc:
+                    if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        attempt_state["cancelled"] = True
+                        raise TurnCancelledError("agy CLI persistent turn cancelled") from None
                     if watchdog.timed_out:
                         attempt_state["timed_out"] = True
                         raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
@@ -2127,10 +2339,17 @@ class AgyCliEngine:
                     attempt_state["broken_pipe"] = True
                     raise RuntimeError(f"agy CLI persistent broken pipe: {detail}") from exc
                 except RuntimeError:
+                    if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                        attempt_state["cancelled"] = True
+                        raise TurnCancelledError("agy CLI persistent turn cancelled") from None
                     if watchdog.timed_out:
                         attempt_state["timed_out"] = True
                         raise RuntimeError(self._format_timeout_error(watchdog.reason)) from None
                     raise
+
+                if attempt_state.get("cancelled") or local_cancel.is_set() or _is_cancel_set(cancel_event):
+                    attempt_state["cancelled"] = True
+                    raise TurnCancelledError("agy CLI persistent turn cancelled")
 
                 if watchdog.timed_out:
                     attempt_state["timed_out"] = True
@@ -2152,29 +2371,36 @@ class AgyCliEngine:
                     done=True,
                 )
             finally:
+                cancel_done.set()
                 watchdog.cancel()
+                with self._proc_lock:
+                    self._active_cancel_events.discard(local_cancel)
                 if not turn_completed:
                     self._reset_persistent_process(
                         proc,
-                        wait_timeout=0.5 if watchdog.timed_out else 2.0,
+                        wait_timeout=0.5 if (watchdog.timed_out or attempt_state.get("cancelled")) else 2.0,
                     )
 
     def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
         resolved_binary = self._resolve_binary()
-        use_persistent = self.persistent and bool(req.episode_id)
+        is_ephemeral = bool(getattr(req, "ephemeral", False))
+        use_persistent = self.persistent and bool(req.episode_id) and not is_ephemeral
         transient_attempt = 0
         recovered_stale_session = False
         recovered_broken_pipe = False
 
         while True:
             saved_conv_id = (
-                self._episode_conversations.get(req.episode_id) if req.episode_id else None
+                None
+                if is_ephemeral
+                else (self._episode_conversations.get(req.episode_id) if req.episode_id else None)
             )
             attempt_state: dict[str, bool] = {
                 "emitted_text": False,
                 "reused_persistent": False,
                 "broken_pipe": False,
                 "timed_out": False,
+                "cancelled": False,
                 "saw_activity": False,
                 "tool_activity": False,
             }
@@ -2184,6 +2410,8 @@ class AgyCliEngine:
                 else:
                     yield from self._stream_single_attempt(resolved_binary, req, attempt_state)
                 return
+            except TurnCancelledError:
+                raise
             except RuntimeError as exc:
                 if (
                     attempt_state["emitted_text"]
