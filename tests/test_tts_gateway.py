@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import argparse
+import io
 import json
 import os
 import subprocess
@@ -72,6 +74,18 @@ def _http_request(
 
 
 class TestTTSGatewayUnit(unittest.TestCase):
+    def test_non_loopback_requires_admin_token_before_socket_binding(self) -> None:
+        with mock.patch.object(ThreadingHTTPServer, "__init__", return_value=None) as init:
+            for host in ("192.168.1.20", "10.0.0.2", "100.64.0.2"):
+                for token in (None, "", "   "):
+                    with self.subTest(host=host, token=token), self.assertRaisesRegex(ValueError, "admin_token is required"):
+                        tts_gateway.EdgeTTSServer((host, 0), admin_token=token)
+            init.assert_not_called()
+            tts_gateway.EdgeTTSServer(("192.168.1.20", 0), admin_token="test-token")
+            for host in ("127.0.0.1", "::1", "localhost"):
+                tts_gateway.EdgeTTSServer((host, 0))
+            self.assertEqual(init.call_count, 4)
+
     def test_pyproject_optional_tts_edge_and_zero_core_deps(self) -> None:
         raw = (REPO_ROOT / "pyproject.toml").read_text(encoding="utf-8")
         data = tomllib.loads(raw)
@@ -127,6 +141,23 @@ class TestTTSGatewayUnit(unittest.TestCase):
 
 
 class TestTTSGatewayHTTPAndFallback(unittest.TestCase):
+    def test_private_bind_token_removal_denies_upstream_writes(self) -> None:
+        self.gw.bind_host = "192.168.1.20"
+        for token, auth, expected in ((None, "", 403), ("", "Bearer test-token", 403),
+                                      ("test-token", "", 401), ("test-token", "Bearer wrong", 401),
+                                      ("test-token", "bEaReR test-token", 200), (None, "Bearer test-token", 403)):
+            with self.subTest(token=token, auth=auth):
+                self.gw.admin_token = token
+                before = self.upstream_cfg_path.read_bytes() if self.upstream_cfg_path.exists() else None
+                status, _, _ = self._raw_http(
+                    self.gw_port, "POST", "/api/upstream",
+                    headers={"Host": "192.168.1.20", "Content-Type": "application/json", "Authorization": auth},
+                    body=b'{"enabled": false}',
+                )
+                self.assertEqual(status, expected)
+                if expected != 200:
+                    self.assertEqual(self.upstream_cfg_path.read_bytes() if self.upstream_cfg_path.exists() else None, before)
+
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
         self.upstream_cfg_path = Path(self._tmp.name) / "tts" / "upstream.json"
@@ -458,6 +489,18 @@ class TestTTSGatewayHTTPAndFallback(unittest.TestCase):
 
 
 class TestTTSGatewayCLI(unittest.TestCase):
+    def test_private_host_without_token_returns_2_without_traceback(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.dict(os.environ, {"SHINOBU_TTS_ADMIN_TOKEN": ""}):
+            parser = tts_gateway.register_tts_gateway_arguments(argparse.ArgumentParser())
+            for flags in ([], ["--json"]):
+                args = parser.parse_args(["--host", "192.168.1.20", "--port", "0", *flags])
+                out, err = io.StringIO(), io.StringIO()
+                with mock.patch("sys.stdout", out), mock.patch("sys.stderr", err):
+                    self.assertEqual(tts_gateway.run_tts_gateway_cli(args, home=Path(tmp)), 2)
+                message = json.loads(err.getvalue())["error"] if flags else err.getvalue()
+                self.assertIn("admin_token is required", message)
+                self.assertNotIn("Traceback", out.getvalue() + err.getvalue())
+
     def _run_cli(self, argv: list[str], home: Path) -> subprocess.CompletedProcess[str]:
         env = os.environ.copy()
         env["SHINOBU_HOME"] = str(home)

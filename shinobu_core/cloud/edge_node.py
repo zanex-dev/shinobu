@@ -22,7 +22,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
-from shinobu_core.cloud.approval import CommandTier, classify_command
+from shinobu_core.cloud.approval import CommandTier, classify_command, resolve_command_executable
 from shinobu_core.engines.openai_compat import normalize_reasoning_effort
 from shinobu_core.protocol.engine import (
     EngineAdapter,
@@ -917,6 +917,11 @@ class EdgeNodeServer:
                 "reason": reason,
             }
 
+        try:
+            resolved_exe = resolve_command_executable(argv[0], tier, resolved_cwd, self.allowed_roots)
+        except ValueError as exc:
+            return 403, {"ok": False, "error": str(exc), "tier": tier.value}
+
         approval_id = ""
         if tier is CommandTier.L1_APPROVAL:
             approved, approval_id = _extract_cloud_approval(payload)
@@ -942,7 +947,7 @@ class EdgeNodeServer:
 
         try:
             proc = subprocess.run(
-                argv,
+                [resolved_exe, *argv[1:]],
                 cwd=str(resolved_cwd),
                 shell=False,
                 capture_output=True,

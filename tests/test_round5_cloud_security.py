@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
@@ -11,6 +12,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 from typing import Any, Iterator
+from unittest import mock
 
 _PKG_ROOT = Path(__file__).resolve().parents[1]
 if str(_PKG_ROOT) not in sys.path:
@@ -45,6 +47,84 @@ class _DummyEngine:
 
 
 class TestRound5ApprovalHardening(unittest.TestCase):
+    def test_program_identity_cannot_inherit_l0_from_basename(self) -> None:
+        for program in ("./untrusted/ls.exe", "../ls", "git.cmd", "ls.bat",
+                        r"C:\evil\ls.exe", "git.PS1", "ls.com", "ls.vbs", "git.js",
+                        ' "./ls" ', "C:ls.exe", "/usr/bin/git"):
+            with self.subTest(program=program):
+                self.assertEqual(classify_command([program, "status"])[0], CommandTier.L1_APPROVAL)
+        for argv in (["/bin/rm", "-rf", "/"], [r"C:\evil\format.com"]):
+            self.assertEqual(classify_command(argv)[0], CommandTier.L2_FORBIDDEN)
+        for program in ("ls", "git", "LS.EXE" if os.name == "nt" else "ls"):
+            self.assertEqual(classify_command([program, "status"])[0], CommandTier.L0_READONLY)
+
+    def test_sandbox_and_edge_execute_the_resolved_l0_binary(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            ws, tools, process_cwd = root / "workspace", root / "tools", root / "process"
+            ws.mkdir()
+            tools.mkdir()
+            process_cwd.mkdir()
+            executable = tools / ("ls.exe" if os.name == "nt" else "ls")
+            executable.write_bytes(b"trusted test binary")
+            executable.chmod(0o755)
+            for filename in ("ls", "ls.exe", "git.cmd"):
+                for directory in (ws, process_cwd):
+                    shadow = directory / filename
+                    shadow.write_bytes(b"untrusted test binary")
+                    shadow.chmod(0o755)
+            sandbox = CloudSandboxTerminal(ws, ApprovalGate(), approval_timeout_sec=0)
+            node = EdgeNodeServer(None, node_token="test-token", allowed_roots=[ws], port=0)
+            fake = mock.Mock(returncode=0, stdout="trusted", stderr="")
+            path = os.pathsep.join(("", ".", "tools", str(ws), str(process_cwd), str(tools)))
+            with mock.patch.dict(os.environ, {"PATH": path, "PATHEXT": ".CMD;.BAT;.EXE"}), \
+                 mock.patch("shinobu_core.cloud.approval.Path.cwd", return_value=process_cwd), \
+                 mock.patch("subprocess.run", return_value=fake) as run:
+                self.assertTrue(sandbox.exec_command(["ls"])["ok"])
+                self.assertEqual(node.handle_exec({"argv": ["ls"]})[0], 200)
+                self.assertEqual(run.call_count, 2)
+                for call in run.call_args_list:
+                    self.assertEqual(call.args[0], [str(executable)])
+                    self.assertFalse(call.kwargs["shell"])
+                run.reset_mock()
+                # Resolve a PATH symlink into the workspace: its target must also be excluded.
+                original_resolve = Path.resolve
+                with mock.patch.object(Path, "resolve", autospec=True, side_effect=lambda p, **kw:
+                                       ws / "ls.exe" if p == executable else original_resolve(p, **kw)):
+                    self.assertEqual(sandbox.exec_command(["ls"])["status"], "path_denied")
+                    self.assertEqual(node.handle_exec({"argv": ["ls"]})[0], 403)
+                # A script-only PATH and workspace shadows cannot revive direct L0 execution.
+                (tools / "git.cmd").write_bytes(b"untrusted script")
+                self.assertEqual(sandbox.exec_command(["git", "status"])["status"], "path_denied")
+                self.assertEqual(node.handle_exec({"argv": ["git", "status"]})[0], 403)
+                with mock.patch.dict(os.environ, {"PATH": os.pathsep.join(("", ".", str(ws)))}):
+                    self.assertEqual(sandbox.exec_command(["ls"])["status"], "path_denied")
+                    self.assertEqual(node.handle_exec({"argv": ["ls"]})[0], 403)
+                run.assert_not_called()
+
+    def test_approved_executable_paths_stay_within_roots(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            ws = Path(tmp).resolve() / "workspace"
+            ws.mkdir()
+            gate = ApprovalGate()
+            sandbox = CloudSandboxTerminal(ws, gate, approval_timeout_sec=0)
+            node = EdgeNodeServer(None, node_token="test-token", allowed_roots=[ws], port=0)
+            with mock.patch("subprocess.run", return_value=mock.Mock(returncode=0, stdout="", stderr="")) as run:
+                for program in ("../outside/bin", r"..\outside\bin", str(ws.parent / "outside" / "bin")):
+                    with self.subTest(program=program):
+                        self.assertEqual(sandbox.exec_command([program])["status"], "path_denied")
+                        self.assertEqual(node.handle_exec({"argv": [program], "cloud_approved": True,
+                                                           "approval_id": "apr_test"})[0], 403)
+                run.assert_not_called()
+                self.assertEqual(gate.list_pending(), [])
+                approved = mock.Mock(approved=True, approval_id="apr_test", actor="owner")
+                with mock.patch.object(gate, "request_approval", return_value=approved):
+                    for program in ("./script.sh", sys.executable):
+                        self.assertTrue(sandbox.exec_command([program])["ok"])
+                        self.assertEqual(node.handle_exec({"argv": [program], "cloud_approved": True,
+                                                           "approval_id": "apr_test"})[0], 200)
+                        self.assertEqual(run.call_args.args[0], [str((ws / program).resolve())])
+
     def test_process_substitution_and_input_redirection_downgraded_to_l1(self) -> None:
         cases = [
             ["cat", "<(whoami)"],

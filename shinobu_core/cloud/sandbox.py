@@ -11,7 +11,7 @@ import re
 import subprocess
 from typing import Any, Sequence
 
-from shinobu_core.cloud.approval import ApprovalGate, CommandTier, classify_command
+from shinobu_core.cloud.approval import ApprovalGate, CommandTier, classify_command, resolve_command_executable
 from shinobu_core.protocol.engine import ToolSpec
 
 _DRIVE_PREFIX_RE = re.compile(r"^[A-Za-z]:")
@@ -354,7 +354,8 @@ class CloudSandboxTerminal:
         # 3. Block argument-level path traversal / sandbox escape before approval or execution.
         try:
             self._validate_argv_paths(argv_list, resolved_cwd)
-        except SandboxPathError as exc:
+            resolved_exe = resolve_command_executable(argv_list[0], tier, resolved_cwd, (self.workspace_dir,))
+        except ValueError as exc:
             return {
                 "ok": False,
                 "status": "path_denied",
@@ -391,7 +392,7 @@ class CloudSandboxTerminal:
         # 5. Execute strictly with shell=False inside resolved_cwd.
         try:
             completed = subprocess.run(
-                argv_list,
+                [resolved_exe, *argv_list[1:]],
                 cwd=str(resolved_cwd),
                 shell=False,
                 capture_output=True,

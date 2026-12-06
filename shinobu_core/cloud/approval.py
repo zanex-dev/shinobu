@@ -5,7 +5,10 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 from enum import Enum
+import os
+from pathlib import Path
 import re
+import sys
 import threading
 import time
 from typing import Any, Callable, Sequence
@@ -396,6 +399,10 @@ def classify_command(argv: Sequence[str]) -> tuple[CommandTier, str]:
         )
 
     # 8. L0 strict readonly allowlist
+    raw_program = tokens[0].strip().strip('"').strip("'").lower()
+    bare_pattern = r"[a-z0-9_-]+(?:\.exe)?" if os.name == "nt" else r"[a-z0-9_-]+"
+    if not re.fullmatch(bare_pattern, raw_program):
+        return CommandTier.L1_APPROVAL, "executable paths and scripts require explicit approval (L1)"
     if prog in _L0_DIRECT_COMMANDS:
         return CommandTier.L0_READONLY, f"readonly allowlisted command '{prog}'"
 
@@ -413,6 +420,50 @@ def classify_command(argv: Sequence[str]) -> tuple[CommandTier, str]:
         CommandTier.L1_APPROVAL,
         f"command '{prog}' is not in readonly allowlist and requires approval (L1)",
     )
+
+
+def resolve_command_executable(program: str, tier: CommandTier, cwd: Path, roots: Sequence[Path]) -> str:
+    """Pin L0 to an absolute PATH binary; confine explicit L1 executable paths."""
+    cleaned = program.strip().strip('"').strip("'")
+    blocked = (*roots, cwd, Path.cwd().resolve())
+    trusted_dirs = []
+    for entry in os.get_exec_path():
+        directory = Path(entry)
+        if not directory.is_absolute():
+            continue
+        directory = directory.resolve()
+        if any(directory.is_relative_to(root) for root in blocked):
+            continue
+        trusted_dirs.append(directory)
+
+    if tier == CommandTier.L0_READONLY:
+        if not re.fullmatch(r"[a-z0-9_-]+(?:\.exe)?" if os.name == "nt" else r"[a-z0-9_-]+", cleaned, re.I):
+            raise ValueError("L0 requires a bare executable name")
+        name = cleaned if os.name != "nt" or cleaned.lower().endswith(".exe") else cleaned + ".exe"
+        for directory in trusted_dirs:
+            executable = (directory / name).resolve()
+            if any(executable.is_relative_to(root) for root in blocked):
+                continue
+            if executable.suffix.lower() in {".cmd", ".bat", ".ps1", ".vbs", ".js", ".sh"}:
+                continue
+            if executable.is_file() and os.access(executable, os.X_OK):
+                return str(executable)
+        raise ValueError(f"no trusted PATH binary found for L0 command: {program}")
+
+    if any(ch in cleaned for ch in "/\\:"):
+        candidate = Path(cleaned.replace("\\", "/"))
+        if ":" in cleaned and not candidate.is_absolute():
+            raise ValueError(f"executable path escapes allowed roots: {program}")
+        executable = (cwd / candidate).resolve()
+        if any(executable.is_relative_to(root) for root in roots):
+            return str(executable)
+        # Preserve approved absolute system tools and the running Python interpreter.
+        if candidate.is_absolute() and (
+            executable == Path(sys.executable).resolve() or executable.parent in trusted_dirs
+        ):
+            return str(executable)
+        raise ValueError(f"executable path escapes allowed roots: {program}")
+    return program
 
 
 @dataclass(frozen=True)

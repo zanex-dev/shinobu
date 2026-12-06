@@ -411,6 +411,8 @@ class EdgeTTSServer(ThreadingHTTPServer):
         )
         token = str(admin_token).strip() if admin_token is not None else ""
         self.admin_token: str | None = token or None
+        if not _is_loopback_hostname(safe_host) and not self.admin_token:
+            raise ValueError("admin_token is required when binding TTS gateway to a non-loopback host")
         super().__init__((safe_host, int(port)), EdgeTTSHandler)
 
 
@@ -460,7 +462,13 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
     def _check_admin_token(self) -> bool:
         expected = self.server.admin_token
         if not expected:
-            return True
+            if _is_loopback_hostname(self.server.bind_host):
+                return True
+            self._send_json(
+                HTTPStatus.FORBIDDEN,
+                {"error": {"message": "Forbidden: admin_token is required for a non-loopback host"}},
+            )
+            return False
         auth = str(self.headers.get("Authorization") or "").strip()
         scheme, _, supplied = auth.partition(" ")
         if scheme.lower() != "bearer" or not supplied.strip():
@@ -862,12 +870,19 @@ def run_tts_gateway_cli(args: argparse.Namespace, *, home: Path | None = None) -
     admin_token = getattr(args, "admin_token", None)
     if admin_token is None:
         admin_token = os.environ.get("SHINOBU_TTS_ADMIN_TOKEN")
-    server = EdgeTTSServer(
-        (safe_host, port),
-        default_voice=voice,
-        upstream_path=upstream_path,
-        admin_token=admin_token,
-    )
+    try:
+        server = EdgeTTSServer(
+            (safe_host, port),
+            default_voice=voice,
+            upstream_path=upstream_path,
+            admin_token=admin_token,
+        )
+    except ValueError as exc:
+        if as_json:
+            print(json.dumps({"error": str(exc)}, ensure_ascii=False), file=sys.stderr, flush=True)
+        else:
+            print(f"[tts-gateway] {exc}", file=sys.stderr, flush=True)
+        return 2
     cfg = load_upstream_config(server.upstream_path)
     mode = (
         f"GPU upstream ({cfg['base_url']}) + edge-tts fallback"
