@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import os
 from pathlib import Path
@@ -22,6 +23,7 @@ from shinobu_core.mcp.client import (
     McpClientError,
     McpServerConfig,
     McpStdioClient,
+    McpTimeoutError,
     _resolve_command,
 )
 from shinobu_core.mcp.community import (
@@ -213,6 +215,180 @@ class TestCwdBinaryHijackPrevention(unittest.TestCase):
 
 
 class TestMcpStdioClientResilience(unittest.TestCase):
+    def test_blocked_pipe_timeout_notify_and_concurrent_close(self) -> None:
+        code = (
+            "import json, sys, time\n"
+            "msg = json.loads(sys.stdin.buffer.readline())\n"
+            "print(json.dumps({'jsonrpc':'2.0','id':msg['id'],'result':{}}), flush=True)\n"
+            "time.sleep(60)\n"
+        )
+        for mode, buffering in (("request", None), ("notify", None), ("close", None),
+                                ("request", 0), ("request", -1), ("notify", 0), ("notify", -1),
+                                ("close", 0), ("close", -1)):
+            with self.subTest(mode=mode, buffering=buffering):
+                client = McpStdioClient(McpServerConfig(
+                    name="blocked-pipe", command=sys.executable,
+                    args=["-u", "-c", code], timeout_sec=0.4,
+                ))
+                errors = []
+                threads = []
+                proc = None
+                shared = None
+                try:
+                    if buffering is None:
+                        client.connect(timeout=3)
+                        proc = client._proc
+                    else:
+                        read_fd, write_fd = os.pipe()
+                        client_stdin = os.fdopen(write_fd, "wb", buffering=buffering)
+                        self.addCleanup(client_stdin.close)
+                        with os.fdopen(read_fd, "rb", buffering=0) as read_end:
+                            proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=read_end)
+                            shared = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"], stdin=read_end)
+                        proc.stdin = client_stdin
+                        client._proc = proc
+                    def send():
+                        try:
+                            params = {"data": "x" * (2 * 1024 * 1024)}
+                            if mode == "notify":
+                                client.notify("large", params)
+                            else:
+                                client.request("large", params, timeout=10 if mode == "close" else 0.2)
+                        except Exception as exc:
+                            errors.append(exc)
+                    started = time.monotonic()
+                    sender = threading.Thread(target=send, daemon=True)
+                    threads.append(sender)
+                    sender.start()
+                    if mode == "close":
+                        time.sleep(0.1)
+                        self.assertTrue(sender.is_alive())
+                        closer = threading.Thread(target=client.close, daemon=True)
+                        threads.append(closer)
+                        closer.start()
+                        closer.join(3)
+                        self.assertFalse(closer.is_alive(), "close blocked on the writer")
+                    sender.join(3)
+                    self.assertFalse(sender.is_alive(), "send ignored its deadline or close")
+                    client.close()
+                    self.assertLess(time.monotonic() - started, 5)
+                    self.assertIsNotNone(proc.poll())
+                    if shared is not None:
+                        self.assertIsNone(shared.poll(), "close terminated an unrelated pipe holder")
+                        self.assertTrue(client_stdin.closed)
+                    self.assertEqual(len(errors), 1)
+                    self.assertIsInstance(errors[0], McpClientError if mode == "close" else McpTimeoutError)
+                    self.assertEqual(client._pending, {})
+                    self.assertFalse(any(t.name.startswith("mcp-") and t.name.endswith("blocked-pipe")
+                                         for t in threading.enumerate()))
+                    with self.assertRaises(McpClientError):
+                        client.notify("after-close")
+                finally:
+                    if proc is None:
+                        proc = client._proc
+                    for child in (proc, shared):
+                        if child is not None and child.poll() is None:
+                            child.kill()
+                            child.wait(timeout=3)
+                    for thread in threads:
+                        thread.join(3)
+                    client.close()
+
+    def test_close_leaves_busy_pipe_cleanup_to_writer(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        stream = mock.Mock(spec=["write", "flush", "close"])
+        def write(data):
+            entered.set()
+            release.wait(5)
+            return len(data)
+        stream.write.side_effect = write
+        client = McpStdioClient(McpServerConfig(name="busy-cleanup", command=sys.executable))
+        client._proc = mock.Mock(stdin=stream, stdout=None, stderr=None, poll=mock.Mock(return_value=0))
+        errors = []
+        def send():
+            try:
+                client.request("ping", timeout=0.1)
+            except McpClientError as exc:
+                errors.append(exc)
+        sender = threading.Thread(target=send, daemon=True)
+        try:
+            sender.start()
+            self.assertTrue(entered.wait(1))
+            sender.join(2)
+            self.assertFalse(sender.is_alive())
+            self.assertIsInstance(errors[0], McpTimeoutError)
+            stream.close.assert_not_called()
+        finally:
+            release.set()
+            sender.join(2)
+            client._writer_thread.join(2)
+            client.close()
+        self.assertFalse(client._writer_thread.is_alive())
+        stream.close.assert_called()
+
+    def test_reader_bounds_and_resynchronizes_oversized_line(self) -> None:
+        from shinobu_core.mcp import client as module
+        for tail in (b'\n{"id":1,"result":{"ok":true}}\n', b""):
+            with self.subTest(tail=bool(tail)):
+                source = io.BytesIO(b'{"id":1,"result":{"data":"' + b"x" * 200000 + b'"}}' + tail)
+                stream = mock.Mock(wraps=source)
+                sizes = []
+                def readline(limit=-1):
+                    self.assertIsInstance(limit, int)
+                    self.assertGreater(limit, 0)
+                    chunk = source.readline(limit)
+                    sizes.append(len(chunk))
+                    return chunk
+                stream.readline.side_effect = readline
+                client = McpStdioClient(McpServerConfig(name="bounded", command=sys.executable))
+                client._proc = mock.Mock(stdout=stream, poll=mock.Mock(return_value=0))
+                waiter = module._PendingCall()
+                client._pending[1] = waiter
+                with mock.patch.object(module, "MAX_FRAME_BYTES", 1024):
+                    client._reader_loop()
+                self.assertTrue(waiter.event.is_set())
+                self.assertTrue(sizes)
+                self.assertLessEqual(max(sizes), 65536)
+                if tail:
+                    self.assertEqual(waiter.response["result"], {"ok": True})
+                else:
+                    self.assertIsInstance(waiter.error, McpClientError)
+
+    def test_outbound_frame_limit_counts_utf8_bytes(self) -> None:
+        from shinobu_core.mcp import client as module
+        client = McpStdioClient(McpServerConfig(name="frame-limit", command=sys.executable))
+        stream = io.BytesIO()
+        client._proc = mock.Mock(stdin=stream, stdout=None, stderr=None, poll=mock.Mock(return_value=0))
+        payload = {"method": "ping", "params": {"text": "é" * 32}}
+        raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        try:
+            with mock.patch.object(module, "MAX_FRAME_BYTES", len(raw)):
+                write = stream.write
+                with mock.patch.object(stream, "write", side_effect=lambda data: write(data[:7])):
+                    client._send_frame(payload)
+                self.assertEqual(stream.getvalue(), raw)
+                with self.assertRaises(McpClientError):
+                    client.request("ping", {"text": "é" * 64}, timeout=0.1)
+                self.assertEqual(stream.getvalue(), raw)
+                self.assertEqual(client._pending, {})
+        finally:
+            client.close()
+
+    def test_response_wait_uses_remaining_send_budget(self) -> None:
+        from shinobu_core.mcp import client as module
+        client = McpStdioClient(McpServerConfig(name="deadline", command=sys.executable))
+        waiter = module._PendingCall()
+        waiter.event = mock.Mock()
+        waiter.event.wait.return_value = False
+        with mock.patch.object(module, "_PendingCall", return_value=waiter), \
+                mock.patch.object(module.time, "monotonic", side_effect=[100.0, 100.3]), \
+                mock.patch.object(client, "_send_frame") as send:
+            with self.assertRaises(McpTimeoutError):
+                client.request("ping", timeout=0.4)
+        self.assertEqual(send.call_args.kwargs["deadline"], 100.4)
+        self.assertAlmostEqual(waiter.event.wait.call_args.kwargs["timeout"], 0.1)
+        self.assertEqual(client._pending, {})
+
     def test_connect_reconnects_after_subprocess_crash(self) -> None:
         server_code = (
             "import json, os, sys\n"

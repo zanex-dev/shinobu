@@ -1037,6 +1037,44 @@ class TestMcpReconnectAndFraming(unittest.TestCase):
         self.assertEqual(len(rest_frames), 1)
         self.assertEqual(rest_frames[0]["id"], 2)
 
+    def test_bounded_reads_reject_lines_and_header_floods(self) -> None:
+        from unittest import mock
+        from shinobu_core.mcp import server as module
+        ping = '{"jsonrpc":"2.0","id":7,"method":"ping"}'.ljust(1023) + "\n"
+        cases = [
+            ("x" * 200000 + "\n" + ping, False, True),
+            ("x" * 200000, False, False),
+            ("é" * 600 + "\n" + ping, False, True),
+            ("cOnTeNt-LeNgTh: " + "1" * 200000, True, False),
+            ("Content-Length: 2\r\nX: " + "x" * 200000, True, False),
+            ("Content-Length: 2\r\n" + "X: y\r\n" * 64 + "\r\n{}", True, False),
+            ("Content-Length: 2\r\n" + ("X: " + "x" * 100 + "\r\n") * 40, True, False),
+        ]
+        for binary in (False, True):
+            for raw, headers, recovers in cases:
+                with self.subTest(binary=binary, headers=headers, size=len(raw)):
+                    source = io.BytesIO(raw.encode("utf-8")) if binary else io.StringIO(raw)
+                    stream = mock.Mock(wraps=source)
+                    sizes = []
+                    def readline(limit=-1):
+                        self.assertIsInstance(limit, int)
+                        self.assertGreater(limit, 0)
+                        chunk = source.readline(limit)
+                        sizes.append(len(chunk))
+                        return chunk
+                    stream.readline.side_effect = readline
+                    output = io.BytesIO()
+                    with mock.patch.multiple(module, MAX_FRAME_BYTES=1024,
+                                             MAX_HEADER_LINE_BYTES=128, MAX_HEADER_BYTES=4096):
+                        self.assertEqual(run_mcp_stdio_server(stdin=stream, stdout=output, client=object()), 0)
+                    self.assertLessEqual(max(sizes), 129 if headers else 65536)
+                    frames = (self._decode_cl_frames(output.getvalue()) if headers else
+                              [json.loads(line) for line in output.getvalue().splitlines()])
+                    self.assertEqual(len(frames), 2 if recovers else 1)
+                    self.assertEqual(frames[0]["error"]["code"], module.JSONRPC_PARSE_ERROR)
+                    if recovers:
+                        self.assertEqual(frames[1]["id"], 7)
+
     def test_content_length_frame_exceeding_max_frame_bytes_is_rejected(self) -> None:
         from shinobu_core.mcp.server import JSONRPC_PARSE_ERROR, MAX_FRAME_BYTES
 

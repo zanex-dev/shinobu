@@ -35,6 +35,9 @@ JSONRPC_INVALID_PARAMS = -32602
 JSONRPC_INTERNAL_ERROR = -32603
 
 MAX_FRAME_BYTES = 8 * 1024 * 1024
+MAX_HEADER_LINE_BYTES = 16 * 1024
+MAX_HEADER_BYTES = 64 * 1024
+MAX_HEADER_LINES = 64
 
 
 class DaemonBackendError(RuntimeError):
@@ -752,7 +755,7 @@ def run_mcp_stdio_server(
     server = McpStdioServer(home=home, client=client)
 
     while True:
-        raw_line = in_stream.readline()
+        raw_line = in_stream.readline(min(MAX_FRAME_BYTES, MAX_HEADER_LINE_BYTES) + 1)
         if not raw_line:
             break
         is_bytes = isinstance(raw_line, (bytes, bytearray))
@@ -760,33 +763,37 @@ def run_mcp_stdio_server(
             line = raw_line.decode("utf-8", errors="replace").strip()
         else:
             line = str(raw_line).strip()
-        if not line:
-            continue
-
         frame_style = "ndjson"
         payload_text = line
 
         if _is_header_start(line):
             frame_style = "content-length"
             headers: dict[str, str] = {}
-            header_line = line
+            header_raw = raw_line
+            header_bytes = 0
+            header_count = 0
             eof_in_headers = False
             while True:
+                header_size = len(header_raw) if is_bytes else len(header_raw.encode("utf-8"))
+                header_bytes += header_size
+                header_count += bool(header_raw.strip())
+                if (header_size > MAX_HEADER_LINE_BYTES or header_bytes > MAX_HEADER_BYTES
+                        or header_count > MAX_HEADER_LINES):
+                    _write_mcp_frame(out_stream, {
+                        "jsonrpc": "2.0", "id": None,
+                        "error": {"code": JSONRPC_PARSE_ERROR, "message": "Parse error: header limit exceeded"},
+                    }, style=frame_style)
+                    return 0
+                header_line = (header_raw.decode("utf-8", errors="replace") if is_bytes else header_raw).strip()
+                if not header_line:
+                    break
                 if ":" in header_line:
                     h_name, h_val = header_line.split(":", 1)
                     headers[h_name.strip().lower()] = h_val.strip()
-                next_raw = in_stream.readline()
-                if not next_raw:
+                header_raw = in_stream.readline(MAX_HEADER_LINE_BYTES + 1)
+                if not header_raw:
                     eof_in_headers = True
                     break
-                next_text = (
-                    next_raw.decode("utf-8", errors="replace").strip()
-                    if isinstance(next_raw, (bytes, bytearray))
-                    else str(next_raw).strip()
-                )
-                if not next_text:
-                    break
-                header_line = next_text
 
             if eof_in_headers:
                 break
@@ -837,10 +844,15 @@ def run_mcp_stdio_server(
                 break
             payload_text = body_text
         else:
+            newline = b"\n" if is_bytes else "\n"
+            if not raw_line.endswith(newline) and len(raw_line) <= MAX_FRAME_BYTES:
+                raw_line += in_stream.readline(MAX_FRAME_BYTES + 1 - len(raw_line))
             raw_byte_len = (
                 len(raw_line) if is_bytes else len(str(raw_line).encode("utf-8"))
             )
             if raw_byte_len > MAX_FRAME_BYTES:
+                while raw_line and not raw_line.endswith(newline):
+                    raw_line = in_stream.readline(65536)
                 _write_mcp_frame(
                     out_stream,
                     {
@@ -856,6 +868,9 @@ def run_mcp_stdio_server(
                     },
                     style=frame_style,
                 )
+                continue
+            payload_text = (raw_line.decode("utf-8", errors="replace") if is_bytes else raw_line).strip()
+            if not payload_text:
                 continue
 
         try:

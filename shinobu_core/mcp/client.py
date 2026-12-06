@@ -11,6 +11,7 @@ fault isolation and strict subprocess cleanup.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import io
 import json
 import logging
 import os
@@ -30,6 +31,7 @@ logger = logging.getLogger(__name__)
 MCP_PROTOCOL_VERSION = "2024-11-05"
 MCP_CONFIG_FILENAME = "mcp_servers.json"
 DEFAULT_TIMEOUT_SEC = 15.0
+MAX_FRAME_BYTES = 8 * 1024 * 1024
 _MAX_STDERR_BYTES = 8192
 _MAX_TOOL_LIST_PAGES = 50
 _SAFE_IDENT_RE = re.compile(r"[^A-Za-z0-9_-]+")
@@ -228,6 +230,16 @@ def format_mcp_tool_result(result: dict[str, Any]) -> str:
     return rendered
 
 
+def _close_pipe(stream: Any) -> None:
+    if stream is not None:
+        try:
+            if isinstance(stream, (io.BufferedReader, io.BufferedWriter)):
+                stream.raw.close()  # Discard buffered output instead of flushing a closed connection.
+            stream.close()
+        except (OSError, ValueError):
+            logger.debug("MCP pipe cleanup failed", exc_info=True)
+
+
 class _PendingCall:
     __slots__ = ("event", "response", "error")
 
@@ -248,6 +260,7 @@ class McpStdioClient:
         self._proc: subprocess.Popen[bytes] | None = None
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
+        self._writer_thread: threading.Thread | None = None
         self._stderr_buf = bytearray()
         self._stderr_lock = threading.Lock()
 
@@ -291,10 +304,15 @@ class McpStdioClient:
             return
 
         try:
-            while True:
-                raw_line = stdout.readline()
+            while self._proc is proc and not self._closed:
+                raw_line = stdout.readline(MAX_FRAME_BYTES + 1)
                 if not raw_line:
                     break
+                if len(raw_line) > MAX_FRAME_BYTES:
+                    while raw_line and not raw_line.endswith(b"\n"):
+                        raw_line = stdout.readline(65536)
+                    logger.warning("MCP server %r emitted oversized stdout frame", self.config.name)
+                    continue
                 line = raw_line.decode("utf-8", errors="replace").strip()
                 if not line:
                     continue
@@ -328,6 +346,8 @@ class McpStdioClient:
                 McpClientError(f"MCP server {self.config.name!r} stdout read error: {exc}")
             )
             return
+        finally:
+            _close_pipe(stdout)
 
         # EOF reached.
         rc = proc.poll() if proc is not None else None
@@ -345,7 +365,7 @@ class McpStdioClient:
         if stderr is None:
             return
         try:
-            while True:
+            while self._proc is proc and not self._closed:
                 chunk = stderr.read(1024)
                 if not chunk:
                     break
@@ -355,24 +375,65 @@ class McpStdioClient:
                         del self._stderr_buf[: len(self._stderr_buf) - _MAX_STDERR_BYTES]
         except OSError:
             pass
+        finally:
+            _close_pipe(stderr)
 
-    def _send_frame(self, payload: dict[str, Any]) -> None:
+    def _send_frame(self, payload: dict[str, Any], *, deadline: float | None = None) -> None:
+        if deadline is None:
+            deadline = time.monotonic() + max(0.1, float(self.config.timeout_sec))
         proc = self._proc
         if proc is None or proc.stdin is None or self._closed:
             raise McpClientError(f"MCP server {self.config.name!r} is not connected")
         raw = (json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + "\n").encode(
             "utf-8"
         )
-        with self._write_lock:
+        if len(raw) > MAX_FRAME_BYTES:
+            raise McpClientError(f"MCP frame exceeds MAX_FRAME_BYTES ({MAX_FRAME_BYTES})")
+        if self._write_lock.acquire(timeout=max(0.0, deadline - time.monotonic())):
             if self._closed or self._proc is not proc or proc.stdin is None:
+                self._write_lock.release()
                 raise McpClientError(f"MCP server {self.config.name!r} is not connected")
-            try:
-                proc.stdin.write(raw)
-                proc.stdin.flush()
-            except (OSError, ValueError) as exc:
-                raise McpClientError(
-                    f"Failed writing to MCP server {self.config.name!r}: {exc}"
-                ) from exc
+            sent = _PendingCall()
+
+            def write() -> None:
+                try:
+                    fd = None
+                    if os.name != "nt" and isinstance(proc.stdin, (io.FileIO, io.BufferedWriter)):
+                        fd = proc.stdin.fileno()
+                        os.set_blocking(fd, False)
+                    remaining = memoryview(raw)
+                    while remaining:
+                        if self._closed or self._proc is not proc:
+                            raise McpClientError("MCP connection closed before write")
+                        try:
+                            count = os.write(fd, remaining) if fd is not None else proc.stdin.write(remaining)
+                        except BlockingIOError:
+                            time.sleep(0.01)
+                            continue
+                        if not count:
+                            raise OSError("MCP stdin write made no progress")
+                        remaining = remaining[count:]
+                    proc.stdin.flush()
+                except (OSError, ValueError, McpClientError) as exc:
+                    sent.error = McpClientError(
+                        f"Failed writing to MCP server {self.config.name!r}: {exc}"
+                    )
+                finally:
+                    if self._closed or self._proc is not proc:
+                        _close_pipe(proc.stdin)
+                    self._write_lock.release()
+                    sent.event.set()
+
+            # Only the active writer owns the lock, including while the OS pipe blocks.
+            writer = threading.Thread(target=write, name=f"mcp-stdin-{self.config.name}", daemon=True)
+            self._writer_thread = writer
+            writer.start()
+            if sent.event.wait(max(0.0, deadline - time.monotonic())):
+                if sent.error is not None:
+                    raise sent.error
+                return
+        self.close()
+        raise McpTimeoutError(f"MCP server {self.config.name!r} timed out sending frame")
 
     def request(
         self,
@@ -387,6 +448,7 @@ class McpStdioClient:
             if timeout is not None
             else max(0.1, float(self.config.timeout_sec))
         )
+        deadline = time.monotonic() + wait_timeout
 
         waiter = _PendingCall()
         with self._pending_lock:
@@ -407,13 +469,13 @@ class McpStdioClient:
             frame["params"] = params
 
         try:
-            self._send_frame(frame)
+            self._send_frame(frame, deadline=deadline)
         except Exception:
             with self._pending_lock:
                 self._pending.pop(req_id, None)
             raise
 
-        if not waiter.event.wait(timeout=wait_timeout):
+        if not waiter.event.wait(timeout=max(0.0, deadline - time.monotonic())):
             with self._pending_lock:
                 self._pending.pop(req_id, None)
             raise McpTimeoutError(
@@ -595,48 +657,48 @@ class McpStdioClient:
             McpClientError(f"MCP server {self.config.name!r} closed")
         )
 
-        proc = self._proc
-        self._proc = None
+        with self._pending_lock:
+            proc = self._proc
+            self._proc = None
         if proc is not None:
-            with self._write_lock:
-                if proc.stdin is not None:
-                    try:
-                        proc.stdin.close()
-                    except OSError:
-                        pass
-
+            # Terminate before touching stdin: a writer may hold its buffered I/O lock.
             if proc.poll() is None:
+                try:
+                    proc.terminate()
+                except OSError:
+                    pass
                 try:
                     proc.wait(timeout=0.5)
                 except subprocess.TimeoutExpired:
                     try:
-                        proc.terminate()
+                        proc.kill()
                     except OSError:
                         pass
                     try:
-                        proc.wait(timeout=1.5)
+                        proc.wait(timeout=0.5)
                     except subprocess.TimeoutExpired:
-                        try:
-                            proc.kill()
-                        except OSError:
-                            pass
-                        try:
-                            proc.wait(timeout=1.5)
-                        except subprocess.TimeoutExpired:
-                            pass
+                        logger.warning("MCP server %r did not exit after kill", self.config.name)
 
-            for stream in (proc.stdout, proc.stderr):
-                if stream is not None:
+        if os.name == "nt":
+            import ctypes
+            import msvcrt
+            cancel = ctypes.windll.kernel32.CancelIoEx
+            cancel.argtypes = [ctypes.c_void_p, ctypes.c_void_p]
+        streams = (proc.stdin, proc.stdout, proc.stderr) if proc is not None else (None, None, None)
+        for thread, stream in zip((self._writer_thread, self._reader_thread, self._stderr_thread), streams):
+            for _ in range(10):
+                if thread is None or not thread.is_alive() or thread is threading.current_thread():
+                    break
+                if os.name == "nt" and isinstance(stream, (io.FileIO, io.BufferedReader, io.BufferedWriter)):
                     try:
-                        stream.close()
-                    except OSError:
-                        pass
-
-        for thread in (self._reader_thread, self._stderr_thread):
-            if thread is not None and thread.is_alive() and thread is not threading.current_thread():
-                thread.join(timeout=0.5)
-        self._reader_thread = None
-        self._stderr_thread = None
+                        cancel(msvcrt.get_osfhandle(stream.fileno()), None)
+                    except (OSError, ValueError):
+                        logger.debug("MCP pipe closed during cancellation", exc_info=True)
+                thread.join(timeout=0.05)
+            if thread is not None and thread.is_alive():
+                logger.warning("MCP I/O thread %r still stopping; leaving cleanup to its owner", thread.name)
+            else:
+                _close_pipe(stream)
 
     def __enter__(self) -> McpStdioClient:
         self.connect()
