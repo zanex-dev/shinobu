@@ -404,6 +404,40 @@ class TestHybridRouterEngine(unittest.TestCase):
             list(it)
         self.assertEqual(len(cloud.stream_calls), 0)
 
+    def test_remote_sse_eof_requires_done_without_cloud_fallback(self) -> None:
+        def handle(handler, payload, auth):
+            handler.send_response(200)
+            handler.send_header("Content-Type", "text/event-stream")
+            handler.end_headers()
+            handler.wfile.write(body)
+
+        server = _MockEdgeNodeServer(handle)
+        self.addCleanup(server.close)
+        registry = WorkerRegistry()
+        registry.register(WorkerRecord(
+            worker_id="eof-worker", role="edge_node", base_url=server.base_url, capabilities=("brain",),
+        ))
+        cloud = _FakeCloudEngine()
+        engine = HybridRouterEngine(cloud, registry, fallback_after_activity=True)
+        for ending in (b"", b'data: {"done":true}\n\n', b'data: [DONE]\n\n'):
+            with self.subTest(ending=ending):
+                body = b'data: {"delta":"PARTIAL"}\n\n' + ending
+                chunks = []
+                stream = engine.stream_turn(TurnRequest(episode_id="eof", system_prefix=""))
+                if ending:
+                    chunks.extend(stream)
+                    self.assertTrue(chunks[-1].done)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "SSE stream truncated"):
+                        for chunk in stream:
+                            chunks.append(chunk)
+                    self.assertFalse(any(chunk.done for chunk in chunks))
+                self.assertEqual("".join(chunk.delta for chunk in chunks), "PARTIAL")
+                self.assertEqual(cloud.stream_calls, [])
+                self.assertFalse(engine._active_responses)
+                self.assertFalse(engine._active_cancels)
+        self.assertEqual(len(server.requests), 3)
+
     def test_route_mode_hot_switch_aliases_and_cloud_mode_preserves_pc_worker(self) -> None:
         def handle(req_handler: BaseHTTPRequestHandler, payload: dict[str, object], auth: str) -> None:
             req_handler.send_response(200)

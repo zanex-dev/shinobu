@@ -334,6 +334,38 @@ class TestOpenAICompatEngine(unittest.TestCase):
         self.assertEqual(sent_tools[0]["type"], "function")
         self.assertEqual(sent_tools[0]["function"]["name"], "lookup_weather")
 
+    def test_sse_eof_requires_completion_marker_without_retry(self) -> None:
+        for ending in ("", "tool_only", "stop", "done", "other_choice"):
+            with self.subTest(ending=ending):
+                body = b'data: {"choices":[{"delta":{"content":"PARTIAL"}}]}\n\n'
+                if ending == "tool_only":
+                    body = b'data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"name":"work","arguments":"{}"}}]}}]}\n\n'
+                if ending == "stop":
+                    body += b'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n\n'
+                elif ending == "done":
+                    body += b'data: [DONE]\n\n'
+                elif ending == "other_choice":
+                    body += b'data: {"choices":[{"delta":{}},{"finish_reason":"stop"}]}\n\n'
+                self.custom_responder = lambda payload: (200, {"Content-Type": "text/event-stream"}, body)
+                self.received_requests.clear()
+                engine = OpenAICompatEngine(
+                    base_url=f"http://127.0.0.1:{self.port}/v1", model="primary",
+                    fallback_models=("backup",), retry_max_attempts=3,
+                )
+                chunks = []
+                stream = engine.stream_turn(TurnRequest(episode_id="eof", system_prefix=""))
+                if ending not in ("", "tool_only"):
+                    chunks.extend(stream)
+                    self.assertTrue(chunks[-1].done)
+                else:
+                    with self.assertRaisesRegex(RuntimeError, "SSE stream truncated"):
+                        for chunk in stream:
+                            chunks.append(chunk)
+                    self.assertFalse(any(chunk.done for chunk in chunks))
+                    self.assertFalse(any(chunk.tool_calls for chunk in chunks))
+                self.assertEqual("".join(chunk.delta for chunk in chunks), "" if ending == "tool_only" else "PARTIAL")
+                self.assertEqual(len(self.received_requests), 1)
+
     def test_vertex_extra_content_preserved_and_omitted_when_absent(self) -> None:
         from shinobu_core.engines.openai_compat import _finalize_tool_buffers
 
@@ -962,6 +994,111 @@ class TestAgySdkEngine(unittest.TestCase):
     def test_invalid_mode_raises(self) -> None:
         with self.assertRaises(ValueError):
             AgySdkEngine(mode="unknown_mode")
+
+    def test_sdk_cancellation_stops_task_and_tracks_agent_cleanup(self) -> None:
+        import asyncio
+        from shinobu_core.protocol.engine import TurnCancelledError
+
+        for phase, trigger in (("chat", "engine"), ("chat", "event"),
+                               ("chat", "swallow"), ("stream", "engine"),
+                               ("stream", "event"), ("stream", "paused_event"), ("stream", "close"),
+                               ("cancel_cleanup", "event"), ("normal_cleanup", "event"), ("error_cleanup", "event")):
+            with self.subTest(phase=phase, trigger=trigger):
+                _, modules = self._build_fake_sdk()
+                agent_cls = modules["google.antigravity"].Agent
+                started, cancelled, exiting, release_exit = (threading.Event() for _ in range(4))
+                handles, side_effects, exit_types, errors, chunks = {}, [], [], [], []
+
+                async def block(agent):
+                    handles.update(loop=asyncio.get_running_loop(), task=asyncio.current_task())
+                    started.set()
+                    try:
+                        await asyncio.sleep(60)
+                    except asyncio.CancelledError:
+                        cancelled.set()
+                        if trigger == "swallow":
+                            return
+                        raise
+                    finally:
+                        agent.conversation_id = "late-conversation"
+                    side_effects.append("ran after cancellation")
+
+                async def chat(agent, prompt):
+                    agent.conversation_id = None
+                    if phase.endswith("cleanup"):
+                        if phase == "cancel_cleanup":
+                            event.set()
+                        if phase == "error_cleanup":
+                            raise RuntimeError("SDK failed")
+                        return types.SimpleNamespace(text="")
+                    if phase == "chat":
+                        await block(agent)
+
+                    async def stream():
+                        yield "READY"
+                        await block(agent)
+                    return types.SimpleNamespace(stream=stream)
+
+                async def exit_agent(agent, exc_type, exc, tb):
+                    exit_types.append(exc_type)
+                    exiting.set()
+                    if phase.endswith("cleanup"):
+                        started.set()
+                        cancelled.set()
+                    while not release_exit.is_set():
+                        await asyncio.sleep(0.005)
+                    exit_types.append("cleaned")
+
+                engine = AgySdkEngine(save_dir="unused", disable_builtin_tools=False)
+                event = threading.Event()
+                request = TurnRequest(episode_id="cancel", system_prefix="", cancel_event=event)
+
+                def consume():
+                    stream = engine.stream_turn(request)
+                    try:
+                        for chunk in stream:
+                            chunks.append(chunk)
+                            if trigger == "paused_event":
+                                release_exit.wait(3)
+                            if trigger == "close":
+                                started.wait(2)
+                                stream.close()
+                                break
+                    except TurnCancelledError as exc:
+                        errors.append(exc)
+
+                with mock.patch.dict(sys.modules, modules), mock.patch.object(agent_cls, "chat", chat), \
+                        mock.patch.object(agent_cls, "__aexit__", exit_agent):
+                    consumer = threading.Thread(target=consume, daemon=True)
+                    consumer.start()
+                    try:
+                        self.assertTrue(started.wait(2))
+                        if trigger in ("engine", "swallow"):
+                            self.assertEqual(engine.cancel_active_turns(), 1)
+                        elif trigger in ("event", "paused_event"):
+                            event.set()
+                        self.assertTrue(cancelled.wait(2))
+                        self.assertTrue(exiting.wait(2))
+                        self.assertEqual(len(engine._sdk_active_cancels), 1)
+                        if phase.endswith("cleanup"):
+                            engine.cancel_active_turns()
+                        self.assertEqual(engine.cancel_active_turns(), 0)
+                        release_exit.set()
+                        consumer.join(2)
+                        self.assertFalse(consumer.is_alive())
+                        expected = {"cancel_cleanup": TurnCancelledError, "normal_cleanup": None, "error_cleanup": RuntimeError}
+                        self.assertEqual(exit_types, [expected.get(phase, TurnCancelledError if trigger == "swallow" else asyncio.CancelledError), "cleaned"])
+                        self.assertEqual(len(errors), 0 if trigger == "close" else 1)
+                        self.assertEqual(side_effects, [])
+                        self.assertEqual(engine._episode_conversations, {})
+                        self.assertFalse(engine._sdk_active_cancels)
+                        if phase != "normal_cleanup":
+                            self.assertFalse(any(chunk.done for chunk in chunks))
+                    finally:
+                        release_exit.set()
+                        if handles and not handles["task"].done():
+                            handles["loop"].call_soon_threadsafe(handles["task"].cancel)
+                        consumer.join(2)
 
     def test_missing_sdk_raises_friendly_runtime_error(self) -> None:
         engine = AgySdkEngine(mode="gemini", model="gemini-2.5-flash")
@@ -3397,6 +3534,47 @@ class TestRound3EngineHardening(unittest.TestCase):
 
 
 class TestMultimodalAndMediaStaging(unittest.TestCase):
+    def test_local_path_checks_real_type_size_and_bounded_read(self) -> None:
+        import stat
+        from shinobu_core.engines import agy_engines, openai_compat
+
+        with tempfile.TemporaryDirectory() as tmp, mock.patch.object(openai_compat, "MAX_ATTACHMENT_BYTES", 16):
+            path = Path(tmp) / "payload.txt"
+            path.write_bytes(b"x" * 17)
+            attachment = MediaAttachment(
+                kind="document", mime_type="text/plain", filename="payload.txt", local_path=str(path), size_bytes=0,
+            )
+            builders = (
+                lambda att: OpenAICompatEngine._build_user_multimodal_parts("", [att]),
+                lambda att: agy_engines._stage_turn_attachments([att], tmp),
+            )
+            for build in builders:
+                for att in (attachment, {**attachment.to_dict(), "size_bytes": 1}):
+                    with self.assertRaisesRegex(ValueError, "attachment exceeds size limit"):
+                        build(att)
+                attachment.local_path = tmp
+                with self.assertRaisesRegex(ValueError, "regular file"):
+                    build(attachment)
+                attachment.local_path = str(path)
+                handle = mock.MagicMock()
+                handle.__enter__.return_value = handle
+                handle.read.return_value = b"x" * 17
+                with mock.patch.object(Path, "open", return_value=handle), \
+                        mock.patch("os.fstat", return_value=types.SimpleNamespace(st_mode=stat.S_IFREG, st_size=1)):
+                    with self.assertRaisesRegex(ValueError, "attachment exceeds size limit"):
+                        build(attachment)
+                handle.read.assert_called_once_with(17)
+                path.write_bytes(b"x" * 16)
+                result = build({**attachment.to_dict(), "size_bytes": 1})
+                if build is builders[1]:
+                    self.assertEqual(result[0][2], 16)
+                else:
+                    self.assertIn("x" * 16, result[0]["text"])
+                path.write_bytes(b"x" * 17)
+            attachment.local_path = str(Path(tmp) / "missing")
+            self.assertIn("[Attached file:", builders[0](attachment)[0]["text"])
+            self.assertEqual(builders[1](attachment), [])
+
     def test_openai_compat_build_messages_multimodal_parts(self) -> None:
         import base64
 
@@ -3679,6 +3857,8 @@ class TestMultimodalAndMediaStaging(unittest.TestCase):
                     req,
                     emit_q,
                     use_persistence=True,
+                    local_cancel=threading.Event(),
+                    cleanup_started=threading.Event(),
                 )
             )
             self.assertEqual(len(captured_prompts), 1)

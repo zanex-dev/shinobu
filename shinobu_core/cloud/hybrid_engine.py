@@ -631,7 +631,7 @@ class HybridRouterEngine:
                     if not saw_meaningful:
                         raise RuntimeError("remote worker SSE stream ended before producing output")
                     if not saw_done:
-                        yield TurnChunk(delta="", done=True)
+                        raise RuntimeError("remote worker SSE stream truncated before completion")
                 except TurnCancelledError:
                     raise
                 except Exception:

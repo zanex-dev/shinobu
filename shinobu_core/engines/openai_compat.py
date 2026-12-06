@@ -18,6 +18,7 @@ from shinobu_core.protocol.engine import ToolSpec, TurnCancelledError, TurnChunk
 
 logger = logging.getLogger(__name__)
 
+MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024
 RETRYABLE_HTTP_STATUSES: frozenset[int] = frozenset({429, 503})
 
 GCP_METADATA_API_KEY = "gcp_metadata"
@@ -168,6 +169,26 @@ def _finalize_tool_buffers(buffers: dict[int, dict[str, Any]]) -> list[dict[str,
             item["extra_content"] = copy.deepcopy(extra_content)
         result.append(item)
     return result
+
+
+def _read_local_attachment(local_path: str) -> bytes:
+    import os
+    import stat
+    from pathlib import Path
+
+    path = Path(local_path).expanduser()
+    if not stat.S_ISREG(path.stat().st_mode):
+        raise ValueError("attachment must be a regular file")
+    with path.open("rb") as fh:
+        st = os.fstat(fh.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError("attachment must be a regular file")
+        if st.st_size > MAX_ATTACHMENT_BYTES:
+            raise ValueError("attachment exceeds size limit")
+        raw = fh.read(MAX_ATTACHMENT_BYTES + 1)
+    if len(raw) > MAX_ATTACHMENT_BYTES:
+        raise ValueError("attachment exceeds size limit")
+    return raw
 
 
 class OpenAICompatEngine:
@@ -509,7 +530,7 @@ class OpenAICompatEngine:
             mime = mime_raw.lower().split(";", 1)[0].strip() or "application/octet-stream"
             if not data_b64 and local_path:
                 try:
-                    raw_file = Path(local_path).expanduser().read_bytes()
+                    raw_file = _read_local_attachment(local_path)
                     data_b64 = base64.b64encode(raw_file).decode("ascii")
                 except OSError:
                     data_b64 = ""
@@ -796,6 +817,7 @@ class OpenAICompatEngine:
 
                 tool_buffers: dict[int, dict[str, Any]] = {}
                 final_usage: dict[str, Any] | None = None
+                saw_done_marker = saw_finish_reason = False
 
                 for raw_line in resp:
                     if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
@@ -811,6 +833,7 @@ class OpenAICompatEngine:
                     if not data_str:
                         continue
                     if data_str == "[DONE]":
+                        saw_done_marker = True
                         break
 
                     event = json.loads(data_str)
@@ -818,6 +841,7 @@ class OpenAICompatEngine:
                         final_usage = event["usage"]
 
                     choices = event.get("choices") or []
+                    saw_finish_reason = saw_finish_reason or any(choice.get("finish_reason") for choice in choices)
                     if not choices:
                         continue
 
@@ -861,6 +885,9 @@ class OpenAICompatEngine:
 
                 if cancel_event is not None and callable(getattr(cancel_event, "is_set", None)) and cancel_event.is_set():
                     raise TurnCancelledError("OpenAICompatEngine turn cancelled")
+
+                if not saw_done_marker and not saw_finish_reason:
+                    raise RuntimeError("OpenAICompatEngine SSE stream truncated before completion")
 
                 final_tool_calls = _finalize_tool_buffers(tool_buffers)
                 yield TurnChunk(

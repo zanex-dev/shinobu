@@ -19,7 +19,7 @@ import uuid
 from pathlib import Path
 from typing import Any, Callable, Iterator, Mapping, Sequence
 
-from shinobu_core.engines.openai_compat import normalize_reasoning_effort
+from shinobu_core.engines.openai_compat import _read_local_attachment, normalize_reasoning_effort
 from shinobu_core.protocol.engine import ToolSpec, TurnCancelledError, TurnChunk, TurnRequest
 
 
@@ -490,6 +490,8 @@ class AgySdkEngine:
         self._session_lock = threading.Lock()
         self._episode_conversations: dict[str, str] = _load_session_map(self.session_map_path)
         self._last_sdk_tool_calls_count: int = 0
+        self._sdk_cancel_lock = threading.Lock()
+        self._sdk_active_cancels: set[Callable[[], bool]] = set()
 
     @property
     def reasoning_effort(self) -> str:
@@ -678,13 +680,19 @@ class AgySdkEngine:
         emit_queue: queue.Queue[TurnChunk | Exception | None],
         *,
         use_persistence: bool,
+        local_cancel: threading.Event,
+        cleanup_started: threading.Event,
     ) -> None:
         can_persist = self._can_persist_conversations(use_persistence) and not bool(
             getattr(req, "ephemeral", False)
         )
         cancel_event = getattr(req, "cancel_event", None)
-        if _is_cancel_set(cancel_event):
-            raise TurnCancelledError("AgySdkEngine turn cancelled before start")
+
+        def check_cancelled() -> None:
+            if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                raise TurnCancelledError("AgySdkEngine turn cancelled")
+
+        check_cancelled()
         has_persisted = bool(can_persist and req.episode_id and req.episode_id in self._episode_conversations)
         media_footer = ""
         if req.attachments:
@@ -701,115 +709,141 @@ class AgySdkEngine:
         agent_cls = sdk.Agent
 
         async with agent_cls(config) as agent:
-            if _is_cancel_set(cancel_event):
-                raise TurnCancelledError("AgySdkEngine turn cancelled")
-            response = await agent.chat(prompt)
+            try:
+                check_cancelled()
+                response = await agent.chat(prompt)
+                check_cancelled()
 
-            if can_persist and req.episode_id:
-                conv_id = self._extract_agent_conversation_id(agent)
-                if conv_id:
-                    self._record_conversation_id(req.episode_id, conv_id)
+                if can_persist and req.episode_id:
+                    conv_id = self._extract_agent_conversation_id(agent)
+                    if conv_id:
+                        check_cancelled()
+                        self._record_conversation_id(req.episode_id, conv_id)
 
-            emitted_any = False
-            stream_fn = getattr(response, "stream", None)
-            if callable(stream_fn):
-                stream_obj = stream_fn()
-                if inspect.isawaitable(stream_obj):
-                    stream_obj = await stream_obj
-                if hasattr(stream_obj, "__aiter__"):
-                    async for piece in stream_obj:
-                        if _is_cancel_set(cancel_event):
-                            raise TurnCancelledError("AgySdkEngine turn cancelled")
+                emitted_any = False
+                stream_fn = getattr(response, "stream", None)
+                if callable(stream_fn):
+                    stream_obj = stream_fn()
+                    if inspect.isawaitable(stream_obj):
+                        stream_obj = await stream_obj
+                    if hasattr(stream_obj, "__aiter__"):
+                        async for piece in stream_obj:
+                            delta = _extract_chunk_text(piece)
+                            check_cancelled()
+                            if delta:
+                                emitted_any = True
+                                emit_queue.put(TurnChunk(delta=delta))
+                    else:
+                        for piece in stream_obj:
+                            delta = _extract_chunk_text(piece)
+                            check_cancelled()
+                            if delta:
+                                emitted_any = True
+                                emit_queue.put(TurnChunk(delta=delta))
+                elif hasattr(response, "__aiter__"):
+                    async for piece in response:
                         delta = _extract_chunk_text(piece)
+                        check_cancelled()
                         if delta:
                             emitted_any = True
                             emit_queue.put(TurnChunk(delta=delta))
-                else:
-                    for piece in stream_obj:
-                        if _is_cancel_set(cancel_event):
-                            raise TurnCancelledError("AgySdkEngine turn cancelled")
-                        delta = _extract_chunk_text(piece)
-                        if delta:
-                            emitted_any = True
-                            emit_queue.put(TurnChunk(delta=delta))
-            elif hasattr(response, "__aiter__"):
-                async for piece in response:
-                    if _is_cancel_set(cancel_event):
-                        raise TurnCancelledError("AgySdkEngine turn cancelled")
-                    delta = _extract_chunk_text(piece)
-                    if delta:
-                        emitted_any = True
-                        emit_queue.put(TurnChunk(delta=delta))
 
-            if not emitted_any:
-                text_attr = getattr(response, "text", response)
-                if callable(text_attr):
-                    text_val = text_attr()
-                    if inspect.isawaitable(text_val):
-                        text_val = await text_val
-                else:
-                    text_val = text_attr
-                text_str = str(text_val or "")
-                if text_str:
-                    emit_queue.put(TurnChunk(delta=text_str))
+                if not emitted_any:
+                    text_attr = getattr(response, "text", response)
+                    if callable(text_attr):
+                        text_val = text_attr()
+                        if inspect.isawaitable(text_val):
+                            text_val = await text_val
+                    else:
+                        text_val = text_attr
+                    text_str = str(text_val or "")
+                    check_cancelled()
+                    if text_str:
+                        emit_queue.put(TurnChunk(delta=text_str))
 
-            # Drain response.tool_calls for telemetry only; SDK already executes tools internally,
-            # so never emit TurnChunk.tool_calls back to Orchestrator for duplicate execution.
-            sdk_tool_calls_count = 0
-            raw_calls = getattr(response, "tool_calls", None)
-            if callable(raw_calls):
-                raw_calls = raw_calls()
-                if inspect.isawaitable(raw_calls):
-                    raw_calls = await raw_calls
-            if raw_calls is not None and not isinstance(raw_calls, (str, bytes)):
-                if hasattr(raw_calls, "__aiter__"):
-                    async for _call in raw_calls:
-                        sdk_tool_calls_count += 1
-                elif hasattr(raw_calls, "__iter__"):
-                    for _call in raw_calls:
-                        sdk_tool_calls_count += 1
-            self._last_sdk_tool_calls_count = sdk_tool_calls_count
+                # Drain response.tool_calls for telemetry only; SDK already executes tools internally,
+                # so never emit TurnChunk.tool_calls back to Orchestrator for duplicate execution.
+                sdk_tool_calls_count = 0
+                raw_calls = getattr(response, "tool_calls", None)
+                if callable(raw_calls):
+                    raw_calls = raw_calls()
+                    if inspect.isawaitable(raw_calls):
+                        raw_calls = await raw_calls
+                if raw_calls is not None and not isinstance(raw_calls, (str, bytes)):
+                    if hasattr(raw_calls, "__aiter__"):
+                        async for _call in raw_calls:
+                            sdk_tool_calls_count += 1
+                    elif hasattr(raw_calls, "__iter__"):
+                        for _call in raw_calls:
+                            sdk_tool_calls_count += 1
+                self._last_sdk_tool_calls_count = sdk_tool_calls_count
 
-            if can_persist and req.episode_id:
-                conv_id = self._extract_agent_conversation_id(agent)
-                if conv_id:
-                    self._record_conversation_id(req.episode_id, conv_id)
+                if can_persist and req.episode_id:
+                    conv_id = self._extract_agent_conversation_id(agent)
+                    if conv_id:
+                        check_cancelled()
+                        self._record_conversation_id(req.episode_id, conv_id)
 
-            usage = _extract_sdk_usage(agent, response)
-            emit_queue.put(TurnChunk(delta="", tool_calls=[], usage=usage, done=True))
+                usage = _extract_sdk_usage(agent, response)
+                check_cancelled()
+                emit_queue.put(TurnChunk(delta="", tool_calls=[], usage=usage, done=True))
+            finally:
+                cleanup_started.set()
 
     def _stream_with_config(self, req: TurnRequest, *, use_persistence: bool) -> Iterator[TurnChunk]:
         effective_persistence = use_persistence and not bool(getattr(req, "ephemeral", False))
         cancel_event = getattr(req, "cancel_event", None)
         if _is_cancel_set(cancel_event):
             raise TurnCancelledError("AgySdkEngine turn cancelled before start")
-        local_cancel = threading.Event()
-        active_lock = getattr(self, "_sdk_cancel_lock", None)
-        if active_lock is None:
-            active_lock = threading.Lock()
-            self._sdk_cancel_lock = active_lock
-            self._sdk_active_cancels: set[threading.Event] = set()
-        with active_lock:
-            self._sdk_active_cancels.add(local_cancel)
-
+        local_cancel, cleanup_started = threading.Event(), threading.Event()
         sdk, types_mod = self._load_sdk()
         config = self._build_config(sdk, types_mod, req, use_persistence=effective_persistence)
         emit_queue: queue.Queue[TurnChunk | Exception | None] = queue.Queue()
+        loop = task = None
+
+        def cancel_task() -> None:
+            if not cleanup_started.is_set():
+                task.cancel()
+
+        def cancel() -> bool:
+            with self._sdk_cancel_lock:
+                if local_cancel.is_set():
+                    return False
+                local_cancel.set()
+                if task is not None and not task.done():
+                    loop.call_soon_threadsafe(cancel_task)
+                return True
+
+        async def run() -> None:
+            nonlocal loop, task
+            with self._sdk_cancel_lock:
+                loop = asyncio.get_running_loop()
+                task = asyncio.create_task(self._run_turn_async(
+                    sdk, config, req, emit_queue,
+                    use_persistence=effective_persistence, local_cancel=local_cancel,
+                    cleanup_started=cleanup_started,
+                ))
+                if local_cancel.is_set():
+                    task.cancel()
+            while not task.done():
+                if _is_cancel_set(cancel_event):
+                    cancel()
+                await asyncio.wait((task,), timeout=0.05)
+            await task
+
+        with self._sdk_cancel_lock:
+            self._sdk_active_cancels.add(cancel)
 
         def _worker() -> None:
             try:
-                asyncio.run(
-                    self._run_turn_async(
-                        sdk,
-                        config,
-                        req,
-                        emit_queue,
-                        use_persistence=effective_persistence,
-                    )
-                )
+                asyncio.run(run())
+            except asyncio.CancelledError:
+                emit_queue.put(TurnCancelledError("AgySdkEngine turn cancelled"))
             except Exception as exc:
                 emit_queue.put(exc)
             finally:
+                with self._sdk_cancel_lock:
+                    self._sdk_active_cancels.discard(cancel)
                 emit_queue.put(None)
 
         thread = threading.Thread(target=_worker, daemon=True)
@@ -823,15 +857,16 @@ class AgySdkEngine:
                     item = emit_queue.get(timeout=0.05)
                 except queue.Empty:
                     continue
+                if local_cancel.is_set() or _is_cancel_set(cancel_event):
+                    raise TurnCancelledError("AgySdkEngine turn cancelled")
                 if item is None:
                     break
                 if isinstance(item, Exception):
                     raise item
                 yield item
         finally:
-            with active_lock:
-                self._sdk_active_cancels.discard(local_cancel)
-            thread.join(timeout=1.0 if (local_cancel.is_set() or _is_cancel_set(cancel_event)) else 5.0)
+            cancel()
+            thread.join(timeout=1.0)
 
     def stream_turn(self, req: TurnRequest) -> Iterator[TurnChunk]:
         yield from self._stream_with_config(
@@ -840,17 +875,9 @@ class AgySdkEngine:
         )
 
     def cancel_active_turns(self) -> int:
-        active_lock = getattr(self, "_sdk_cancel_lock", None)
-        if active_lock is None:
-            return 0
-        with active_lock:
-            events = list(getattr(self, "_sdk_active_cancels", ()))
-        count = 0
-        for ev in events:
-            if not ev.is_set():
-                ev.set()
-                count += 1
-        return count
+        with self._sdk_cancel_lock:
+            cancels = list(self._sdk_active_cancels)
+        return sum(cancel() for cancel in cancels)
 
     def complete_json(self, system: str, prompt: str) -> dict[str, Any]:
         req = TurnRequest(
@@ -1025,13 +1052,11 @@ def _stage_turn_attachments(
             filename = str(att.get("filename") or "")
             data_b64 = str(att.get("data_b64") or "").strip()
             local_path = str(att.get("local_path") or "").strip()
-            size_bytes = int(att.get("size_bytes") or 0)
         else:
             mime = str(getattr(att, "mime_type", "") or "application/octet-stream").strip() or "application/octet-stream"
             filename = str(getattr(att, "filename", "") or "")
             data_b64 = str(getattr(att, "data_b64", "") or "").strip()
             local_path = str(getattr(att, "local_path", "") or "").strip()
-            size_bytes = int(getattr(att, "size_bytes", 0) or 0)
 
         if data_b64:
             raw_bytes = base64.b64decode(data_b64)
@@ -1047,9 +1072,9 @@ def _stage_turn_attachments(
             staged.append((str(dest), mime, len(raw_bytes)))
         elif local_path:
             existing = Path(local_path).expanduser().resolve()
-            if existing.is_file():
-                actual_size = size_bytes or existing.stat().st_size
-                staged.append((str(existing), mime, actual_size))
+            if existing.exists():
+                raw_bytes = _read_local_attachment(str(existing))
+                staged.append((str(existing), mime, len(raw_bytes)))
     return staged
 
 
