@@ -322,6 +322,7 @@ class ModelComplexityClassifier:
         self._agy_engine: Any = agy_engine
         self._agy_callable: Callable[..., str] | None = agy_callable
         self.agy_timeout_sec: float = float(agy_timeout_sec)
+        self._remote_slot = threading.BoundedSemaphore(1)
 
         self.ema_alpha: float = float(ema_alpha)
         self._ema_lock = threading.Lock()
@@ -457,7 +458,7 @@ class ModelComplexityClassifier:
             raise ValueError("Non-object JSON returned from classifier API")
         return _extract_chat_completion_text(parsed)
 
-    def _invoke_agy_sync(self, prompt_text: str) -> str:
+    def _invoke_agy_sync(self, prompt_text: str, cancel_event: threading.Event) -> str:
         if self._agy_callable is not None:
             sig = inspect.signature(self._agy_callable)
             positional = [
@@ -481,34 +482,49 @@ class ModelComplexityClassifier:
             system_prefix=CLASSIFIER_SYSTEM_PROMPT,
             user_text=prompt_text,
             tools=[],
+            ephemeral=True,
+            cancel_event=cancel_event,
         )
-        stream_no_persist = getattr(self._agy_engine, "_stream_with_config", None)
-        if callable(stream_no_persist):
-            chunks = stream_no_persist(req, use_persistence=False)
-        else:
-            chunks = self._agy_engine.stream_turn(req)
-        parts = [chunk.delta for chunk in chunks if getattr(chunk, "delta", "")]
+        chunks = self._agy_engine.stream_turn(req)
+        parts = []
+        try:
+            for chunk in chunks:
+                if cancel_event.is_set():
+                    break
+                if chunk.delta:
+                    parts.append(chunk.delta)
+        finally:
+            close = getattr(chunks, "close", None)
+            if callable(close):
+                close()
         return "".join(parts)
 
     def _call_agy_once(self, prompt_text: str) -> str:
         done = threading.Event()
+        cancel_event = threading.Event()
         outcome: dict[str, Any] = {}
 
         def _runner() -> None:
             try:
-                outcome["text"] = self._invoke_agy_sync(prompt_text)
+                outcome["text"] = self._invoke_agy_sync(prompt_text, cancel_event)
             except Exception as exc:  # noqa: BLE001
                 outcome["error"] = exc
             finally:
+                self._remote_slot.release()
                 done.set()
 
-        worker = threading.Thread(
-            target=_runner,
-            name="shinobu-classifier-agy",
-            daemon=True,
-        )
-        worker.start()
+        try:
+            worker = threading.Thread(
+                target=_runner,
+                name="shinobu-classifier-agy",
+                daemon=True,
+            )
+            worker.start()
+        except Exception:
+            self._remote_slot.release()
+            raise
         if not done.wait(timeout=self.agy_timeout_sec):
+            cancel_event.set()
             raise TimeoutError(
                 f"AGY classifier timed out after {self.agy_timeout_sec:.2f}s"
             )
@@ -561,21 +577,28 @@ class ModelComplexityClassifier:
         errors: list[str] = []
 
         for channel in candidates:
+            if not self._remote_slot.acquire(blocking=False):
+                errors.append("remote_busy")
+                break
             ch_start = time.perf_counter()
             timeout_sec = (
                 self.api_timeout_sec if channel == "api" else self.agy_timeout_sec
             )
             try:
-                raw_output = (
-                    self._call_api_once(prompt_text)
-                    if channel == "api"
-                    else self._call_agy_once(prompt_text)
-                )
+                if channel == "api":
+                    try:
+                        raw_output = self._call_api_once(prompt_text)
+                    finally:
+                        self._remote_slot.release()
+                else:
+                    raw_output = self._call_agy_once(prompt_text)
                 classified_effort, parsed_reason = parse_classified_effort(raw_output)
             except Exception as exc:  # noqa: BLE001
                 self._update_ema_failure(channel, timeout_sec)
                 errors.append(f"{channel}:{type(exc).__name__}")
                 logger.debug("Classifier channel %s failed: %s", channel, exc)
+                if channel == "agy" and isinstance(exc, TimeoutError):
+                    break
                 continue
 
             ch_elapsed_ms = (time.perf_counter() - ch_start) * 1000.0

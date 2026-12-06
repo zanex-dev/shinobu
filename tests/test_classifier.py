@@ -7,6 +7,7 @@ import io
 import json
 import os
 import tempfile
+import threading
 import time
 import unittest
 import urllib.error
@@ -278,9 +279,13 @@ class TestModelComplexityClassifier(unittest.TestCase):
 
         class _StubAgyEngine:
             def _stream_with_config(self, req: Any, *, use_persistence: bool):
+                raise AssertionError("private method must not be called")
+
+            def stream_turn(self, req: Any):
                 recorded["episode_id"] = req.episode_id
                 recorded["tools"] = req.tools
-                recorded["use_persistence"] = use_persistence
+                recorded["ephemeral"] = req.ephemeral
+                recorded["cancel_event"] = req.cancel_event
                 yield TurnChunk(delta="high", done=True)
 
         clf = ModelComplexityClassifier(backend="agy", agy_engine=_StubAgyEngine())
@@ -289,7 +294,133 @@ class TestModelComplexityClassifier(unittest.TestCase):
         self.assertEqual(res.effort, "high")
         self.assertEqual(recorded["episode_id"], "")
         self.assertEqual(recorded["tools"], [])
-        self.assertFalse(recorded["use_persistence"])
+        self.assertTrue(recorded["ephemeral"])
+        self.assertIsNotNone(recorded["cancel_event"])
+
+    def test_agy_cooperative_timeout_cancels_and_closes_stream(self) -> None:
+        requests, workers = [], []
+        cancelled, closed, overconsumed = (threading.Event() for _ in range(3))
+
+        def stream(req):
+            requests.append(req)
+            workers.append(threading.current_thread())
+            if req.cancel_event.wait(1):
+                cancelled.set()
+            try:
+                yield TurnChunk(delta="high")
+                overconsumed.set()
+            finally:
+                closed.set()
+
+        engine = mock.Mock(spec=["stream_turn", "cancel_active_turns"], stream_turn=mock.Mock(side_effect=stream))
+        clf = ModelComplexityClassifier(backend="agy", agy_engine=engine, agy_timeout_sec=0.05)
+        start = time.perf_counter()
+        result = clf.classify("Analyze distributed scheduler", current_effort="medium")
+        self.assertLess(time.perf_counter() - start, 0.25)
+        self.assertEqual((result.backend, result.effort, result.upgraded), ("fallback", "medium", False))
+        self.assertTrue(requests[0].cancel_event.is_set())
+        self.assertTrue(cancelled.wait(0.5))
+        workers[0].join(0.5)
+        self.assertFalse(workers[0].is_alive())
+        self.assertTrue(closed.is_set())
+        self.assertFalse(overconsumed.is_set())
+        engine.cancel_active_turns.assert_not_called()
+        self.assertTrue(clf._remote_slot.acquire(blocking=False))
+        clf._remote_slot.release()
+
+    def test_agy_noncooperative_worker_is_bounded_and_late_result_ignored(self) -> None:
+        release = threading.Event()
+        workers, requests, results = [], [], []
+        peak = 0
+
+        def stream(req):
+            nonlocal peak
+            workers.append(threading.current_thread())
+            requests.append(req)
+            peak = max(peak, sum(t.is_alive() and t.name == "shinobu-classifier-agy" for t in workers))
+            release.wait(5)
+            yield TurnChunk(delta="high", done=True)
+
+        engine = mock.Mock(spec=["stream_turn", "cancel_active_turns"], stream_turn=mock.Mock(side_effect=stream))
+        api = mock.Mock(return_value="medium")
+        clf = ModelComplexityClassifier(
+            backend="auto", api_caller=api, agy_engine=engine,
+            agy_timeout_sec=0.05, initial_api_ema_ms=450,
+        )
+        callers = []
+        try:
+            first = clf.classify("Analyze scheduler", current_effort="medium")
+            ema = clf.ema_ms
+            start = time.perf_counter()
+            for _ in range(20):
+                results.append(clf.classify("Analyze scheduler", current_effort="medium"))
+            callers = [threading.Thread(target=lambda: results.append(
+                clf.classify("Analyze scheduler", current_effort="medium")
+            )) for _ in range(24)]
+            for caller in callers:
+                caller.start()
+            for caller in callers:
+                caller.join(0.5)
+                self.assertFalse(caller.is_alive())
+            self.assertLess(time.perf_counter() - start, 0.25)
+            self.assertEqual(len(results), 44)
+            self.assertTrue(all((r.backend, r.effort, r.upgraded) == ("fallback", "medium", False)
+                                for r in [first, *results]))
+            self.assertEqual(peak, 1)
+            self.assertEqual(len(workers), 1)
+            self.assertTrue(workers[0].is_alive())
+            self.assertTrue(requests[0].cancel_event.is_set())
+            self.assertEqual(clf.ema_ms, ema)
+            api.assert_not_called()
+        finally:
+            release.set()
+            for thread in [*callers, *workers]:
+                thread.join(1)
+        self.assertEqual(clf.ema_ms, ema)
+        self.assertEqual((first.backend, first.effort), ("fallback", "medium"))
+        clf.backend = "agy"
+        recovered = clf.classify("Analyze scheduler")
+        self.assertEqual((recovered.backend, recovered.effort), ("agy", "high"))
+        self.assertIsNot(requests[0].cancel_event, requests[1].cancel_event)
+        engine.cancel_active_turns.assert_not_called()
+
+    def test_api_busy_slot_and_release_on_success_parse_error_or_failure(self) -> None:
+        entered, release = threading.Event(), threading.Event()
+        results = []
+
+        def api(*_args):
+            entered.set()
+            release.wait(2)
+            return "high"
+
+        caller = mock.Mock(side_effect=api)
+        clf = ModelComplexityClassifier(backend="api", api_caller=caller)
+        worker = threading.Thread(target=lambda: results.append(clf.classify("Analyze scheduler")))
+        worker.start()
+        try:
+            self.assertTrue(entered.wait(0.5))
+            ema = clf.ema_ms
+            start = time.perf_counter()
+            busy = clf.classify("Analyze scheduler", current_effort="medium")
+            self.assertLess(time.perf_counter() - start, 0.25)
+            self.assertEqual((busy.backend, busy.effort), ("fallback", "medium"))
+            self.assertEqual(clf.ema_ms, ema)
+            self.assertEqual(caller.call_count, 1)
+        finally:
+            release.set()
+            worker.join(1)
+        self.assertEqual(results[0].backend, "api")
+        caller.side_effect = ["invalid", RuntimeError("API unavailable"), "medium"]
+        self.assertEqual(clf.classify("Analyze scheduler").backend, "fallback")
+        self.assertEqual(clf.classify("Analyze scheduler").backend, "fallback")
+        self.assertEqual(clf.classify("Analyze scheduler").backend, "api")
+
+    def test_agy_start_failure_releases_slot_and_single_argument_callable_recovers(self) -> None:
+        clf = ModelComplexityClassifier(backend="agy", agy_callable=lambda prompt: "high")
+        with mock.patch("threading.Thread.start", side_effect=RuntimeError("cannot start thread")):
+            result = clf.classify("Analyze scheduler", current_effort="medium")
+        self.assertEqual((result.backend, result.effort), ("fallback", "medium"))
+        self.assertEqual(clf.classify("Analyze scheduler").backend, "agy")
 
 
 class TestBuildClassifierFromEnv(unittest.TestCase):
