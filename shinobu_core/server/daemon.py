@@ -2753,9 +2753,15 @@ class DaemonServer:
             if event.kind == EventKind.STATE_CHANGED:
                 payload = event.payload
                 state = payload.get("state") or payload.get("to") or payload.get("to_state") or payload.get("new_state")
+                reason = payload.get("reason")
                 if (isinstance(state, str) and state.strip().lower() == "idle"
-                        and payload.get("reason") not in ("sleep", "sleep_consolidate", "episode_new")
+                        and reason not in ("sleep", "sleep_consolidate")
                         and self.orchestrator._in_flight_turns > 0):
+                    if reason != "episode_new":
+                        return
+                    live_payload = dict(payload)
+                    live_payload["state"] = self.state_machine.snapshot().get("state", "thinking")
+                    self.broker.publish(Event(kind=event.kind, payload=live_payload, episode_id=event.episode_id))
                     return
             if event.kind != EventKind.CANCELLED or event.episode_id == self.orchestrator.active_episode_id:
                 self.state_machine.apply_event(event)

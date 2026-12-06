@@ -340,8 +340,9 @@ class AntigravityIntelWatcher:
                     break
                 window_posts, window_gist = window
                 numbers = [_number(p.get("post_number")) for p in window_posts if _number(p.get("post_number"))]
+                first_unread = min((n for n in numbers if n >= next_target), default=0)
                 if (not numbers or numbers != sorted(set(numbers))
-                        or max(numbers) <= contiguous or min(numbers) > next_target + 1):
+                        or max(numbers) <= contiguous or not first_unread or first_unread > next_target + 1):
                     break
                 by_num.update((_number(p.get("post_number")), p) for p in window_posts if _number(p.get("post_number")))
                 gist = window_gist or gist
