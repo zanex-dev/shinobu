@@ -1653,6 +1653,9 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                     dry_run=dry_run,
                 )
         except Exception as exc:
+            if isinstance(exc, RuntimeError) and str(exc) == "memory changed during compaction; please retry":
+                self._send_json(HTTPStatus.CONFLICT, {"error": "memory_compact_conflict", "detail": str(exc)})
+                return
             self._send_json(
                 HTTPStatus.INTERNAL_SERVER_ERROR,
                 {"error": "memory_compact_failed", "detail": str(exc)},
@@ -2515,13 +2518,21 @@ class _InProcessDaemonBackend:
         final_text = ""
         episode_id = self._daemon.orchestrator.active_episode_id or ""
         with self._daemon.chat_lock:
-            for ev in self._daemon.orchestrator.send_message(text):
-                self._daemon.publish_event(ev)
-                events_out.append(ev.to_dict())
-                if ev.episode_id:
-                    episode_id = ev.episode_id
-                if ev.kind == "done" and isinstance(ev.payload, dict):
-                    final_text = str(ev.payload.get("text", ""))
+            orch = self._daemon.orchestrator
+            try:
+                for ev in orch.send_message(text):
+                    self._daemon.publish_event(ev)
+                    events_out.append(ev.to_dict())
+                    if ev.episode_id:
+                        episode_id = ev.episode_id
+                    if ev.kind == "done" and isinstance(ev.payload, dict):
+                        final_text = str(ev.payload.get("text", ""))
+            finally:
+                with orch._meta_lock:
+                    if (orch._in_flight_turns == 0 and orch.state == "idle"
+                            and self._daemon.state_machine.state in ("thinking", "speaking")):
+                        self._daemon.publish_event(Event(EventKind.STATE_CHANGED,
+                            {"state": "idle", "reason": "turn_finished"}, episode_id=episode_id))
         return {
             "episode_id": episode_id,
             "text": final_text,
@@ -2738,9 +2749,17 @@ class DaemonServer:
 
     def publish_event(self, event: Event) -> None:
         """Sync state machine (if applicable) and fan-out event to SSE subscribers."""
-        if event.kind != EventKind.CANCELLED or event.episode_id == self.orchestrator.active_episode_id:
-            self.state_machine.apply_event(event)
-        self.broker.publish(event)
+        with self.orchestrator._meta_lock:
+            if event.kind == EventKind.STATE_CHANGED:
+                payload = event.payload
+                state = payload.get("state") or payload.get("to") or payload.get("to_state") or payload.get("new_state")
+                if (isinstance(state, str) and state.strip().lower() == "idle"
+                        and payload.get("reason") not in ("sleep", "sleep_consolidate", "episode_new")
+                        and self.orchestrator._in_flight_turns > 0):
+                    return
+            if event.kind != EventKind.CANCELLED or event.episode_id == self.orchestrator.active_episode_id:
+                self.state_machine.apply_event(event)
+            self.broker.publish(event)
 
     def _write_endpoint_file(self) -> dict[str, Any]:
         info = {

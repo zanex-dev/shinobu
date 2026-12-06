@@ -317,6 +317,26 @@ class TestOrchestratorAndConsolidator(unittest.TestCase):
         with self.assertRaises(KeyError):
             consolidate_episode(self.home, self.store, engine, "ep-does-not-exist")
 
+    def test_idle_hooks_can_wait_for_cross_thread_cancellation(self) -> None:
+        for fail in (False, True):
+            with self.subTest(fail=fail), ThreadPoolExecutor(max_workers=1) as pool:
+                orch = Orchestrator(self.home, self.store, MockEngine(), kernel=ShinobuKernel(home=self.home))
+                observed = []
+                def listen(event):
+                    if event.payload.get("to") == "idle":
+                        observed.append(orch._meta_lock._is_owned())
+                        observed.append(pool.submit(orch.cancel_active_turns).result(timeout=0.5))
+                orch.kernel.hooks.on("state_changed", listen)
+                with patch.object(self.store, "append_turn_batch", side_effect=RuntimeError("injected") if fail else None,
+                                  wraps=self.store.append_turn_batch):
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "injected"):
+                            list(orch.send_message("error"))
+                    else:
+                        list(orch.send_message("normal"))
+                self.assertEqual(observed, [False, 1])
+                self.assertEqual((orch._in_flight_turns, orch.state), (0, "idle"))
+
 
 class TestHeartbeatAutoSleep(unittest.TestCase):
     def test_auto_sleep_disabled_by_default_zero_token(self) -> None:
@@ -1663,6 +1683,44 @@ class TestEpisodeReasoningRatchetAndIdleArchive(unittest.TestCase):
 
 
 class TestOrchestratorParallelBatchAndCancel(unittest.TestCase):
+    def test_idle_transition_is_atomic_with_new_turn_registration(self) -> None:
+        from shinobu_core.protocol.events import Event
+        for fail in (False, True):
+            with self.subTest(fail=fail), tempfile.TemporaryDirectory() as tmp, MemoryStore(Path(tmp) / "memory.db") as store:
+                orch = Orchestrator(home=tmp, store=store, engine=MockEngine())
+                entered, release = threading.Event(), threading.Event()
+                held = []
+                def pause(*args, **kwargs):
+                    event = Event(*args, **kwargs)
+                    if event.kind == "state_changed" and event.payload.get("to") == "idle" and not held:
+                        held.append(orch._meta_lock._is_owned())
+                        entered.set()
+                        self.assertTrue(release.wait(5))
+                    return event
+                other = orch.send_message("second", ephemeral=True)
+                with patch("shinobu_core.runtime.orchestrator.Event", side_effect=pause), \
+                        patch.object(store, "append_turn_batch", side_effect=RuntimeError("injected") if fail else None,
+                                     wraps=store.append_turn_batch), ThreadPoolExecutor(max_workers=2) as pool:
+                    first = pool.submit(list, orch.send_message("first"))
+                    try:
+                        self.assertTrue(entered.wait(5))
+                        second = pool.submit(next, other)
+                        if not held[0]:
+                            second.result(5)
+                    finally:
+                        release.set()
+                    if fail:
+                        with self.assertRaisesRegex(RuntimeError, "injected"):
+                            first.result(5)
+                    else:
+                        first.result(5)
+                    second.result(5)
+                    self.assertEqual(orch._in_flight_turns, 1)
+                    self.assertNotEqual(orch.state, "idle")
+                    self.assertEqual(held, [True])
+                list(other)
+                self.assertEqual((orch._in_flight_turns, orch.state), (0, "idle"))
+
     def test_atomic_batch_commit_and_cancel_leaves_no_orphan_user_turn(self) -> None:
         import threading
         import time
@@ -1718,6 +1776,9 @@ class TestOrchestratorParallelBatchAndCancel(unittest.TestCase):
                 # Concurrent ephemeral turn finishes while slow is in-flight
                 fast_events = list(orch.send_message("fast-question", ephemeral=True))
                 self.assertTrue(any(e.kind == "done" for e in fast_events))
+                self.assertEqual(orch._in_flight_turns, 1)
+                self.assertNotEqual(orch.state, "idle")
+                self.assertFalse(any(e.kind == "state_changed" and e.payload.get("to") == "idle" for e in fast_events))
 
                 # Cancel slow turn
                 cancelled = orch.cancel_active_turns()

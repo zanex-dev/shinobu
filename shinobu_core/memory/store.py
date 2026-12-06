@@ -216,9 +216,16 @@ class MemoryStore:
         self, episode_id: str, date_label: str, payload: dict[str, Any]
     ) -> dict[str, Any]:
         with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            run = self.get_consolidation_run(episode_id)
+            if run and (run["applied"] or json.loads(run["payload_json"]).get("turn_watermark") == payload["turn_watermark"]):
+                return run
+            if payload["turn_watermark"] != self.turn_watermark(episode_id):
+                raise RuntimeError("episode changed during consolidation; please retry")
             self._conn.execute(
                 "INSERT INTO consolidation_runs (episode_id, date_label, payload_json, created_at) "
-                "VALUES (?, ?, ?, ?) ON CONFLICT(episode_id) DO NOTHING",
+                "VALUES (?, ?, ?, ?) ON CONFLICT(episode_id) DO UPDATE SET "
+                "payload_json=excluded.payload_json, created_at=excluded.created_at",
                 (episode_id, date_label, json.dumps(payload, ensure_ascii=False), payload["created_at"]),
             )
             run = self.get_consolidation_run(episode_id)
@@ -235,8 +242,10 @@ class MemoryStore:
             run = self.get_consolidation_run(episode_id)
             if run is None or self.get_episode(episode_id) is None:
                 raise KeyError(f"Consolidation run or episode not found: {episode_id}")
-            yield run
             plan = json.loads(run["payload_json"])
+            if not run["applied"] and plan.get("turn_watermark") != self.turn_watermark(episode_id):
+                raise RuntimeError("episode changed during consolidation; please retry")
+            yield run
             now = _utc_now_iso()
             if not run["applied"]:
                 for fact in plan["new_facts"]:
@@ -270,6 +279,53 @@ class MemoryStore:
                 self._conn.execute(
                     "UPDATE consolidation_runs SET applied=1, applied_at=? WHERE episode_id=?", (now, episode_id)
                 )
+
+    def facts_snapshot(self) -> tuple[list[dict[str, Any]], str]:
+        with self._lock:
+            facts = [dict(row) for row in self._conn.execute(
+                "SELECT id, key, value, confidence, source_episode, updated_at "
+                "FROM facts ORDER BY updated_at DESC, id DESC"
+            ).fetchall()]
+            fingerprint = hashlib.sha256(json.dumps(facts, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+            return facts, fingerprint
+
+    @contextmanager
+    def commit_compaction_transaction(
+        self, memory_path: Path, memory_sha: str, facts_fingerprint: str,
+        remove_fact_ids: list[int], upsert_facts: list[dict[str, Any]],
+    ) -> Iterator[list[dict[str, Any]]]:
+        """Validate the snapshot and serialize document/fact changes with consolidation."""
+        with self._lock, self._conn:
+            self._conn.execute("BEGIN IMMEDIATE")
+            original = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
+            if (hashlib.sha256(original.encode("utf-8")).hexdigest() != memory_sha
+                    or self.facts_snapshot()[1] != facts_fingerprint):
+                raise RuntimeError("memory changed during compaction; please retry")
+            saved_facts: list[dict[str, Any]] = []
+            try:
+                yield saved_facts
+                for fid in remove_fact_ids:
+                    self._conn.execute("DELETE FROM facts WHERE id=?", (fid,))
+                for fact in upsert_facts:
+                    self._conn.execute(
+                        "INSERT INTO facts (key, value, confidence, source_episode, updated_at) "
+                        "VALUES (?, ?, ?, 'compaction', ?) ON CONFLICT(key) DO UPDATE SET "
+                        "value=excluded.value, confidence=excluded.confidence, "
+                        "source_episode=excluded.source_episode, updated_at=excluded.updated_at",
+                        (fact["key"], fact["value"], fact["confidence"], _utc_now_iso()),
+                    )
+                    saved_facts.append(dict(self._conn.execute("SELECT * FROM facts WHERE key=?", (fact["key"],)).fetchone()))
+                self._conn.commit()
+            except BaseException:
+                if memory_path.read_text(encoding="utf-8") != original:
+                    from shinobu_core.memory.consolidator import _atomic_write_text
+                    _atomic_write_text(memory_path, original)
+                raise
+
+    def turn_watermark(self, episode_id: str) -> list[int]:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*), COALESCE(MAX(id), 0) FROM turns WHERE episode_id=?", (episode_id,)).fetchone()
+            return list(row)
 
     # ------------------------------------------------------------------
     # Episodes (immutable L0 prefix per active episode)

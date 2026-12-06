@@ -17,6 +17,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import UTC, date, datetime
+import hashlib
 import json
 import logging
 import os
@@ -251,8 +252,6 @@ def _append_journal(
     existing = journal_path.read_text(encoding="utf-8") if journal_path.exists() else ""
     start = f"<!-- shinobu:episode:{episode_id}:start -->"
     end = f"<!-- shinobu:episode:{episode_id}:end -->"
-    if start in existing and end in existing[existing.index(start) + len(start):]:
-        return journal_path
 
     lines: list[str] = []
     if not existing:
@@ -277,8 +276,13 @@ def _append_journal(
             lines.append(f"- [{loop['trigger_at']}] {loop['label']}")
     lines.extend([end, ""])
     block = "\n".join(lines) + "\n"
-    _backup_memory_md(journal_path, journals_dir / "_versions")
-    _atomic_write_text(_journal_path(home_path, date_label), existing + "\n" + block)
+    if start in existing and end in existing[existing.index(start) + len(start):]:
+        updated = existing[:existing.index(start)] + block.rstrip("\n") + existing[existing.index(end, existing.index(start)) + len(end):]
+    else:
+        updated = existing + "\n" + block
+    if updated != existing:
+        _backup_memory_md(journal_path, journals_dir / "_versions")
+        _atomic_write_text(_journal_path(home_path, date_label), updated)
     return journal_path
 
 
@@ -296,8 +300,6 @@ def _update_memory_md(
     existing_raw = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
     start = f"<!-- shinobu:episode:{episode_id}:start -->"
     end = f"<!-- shinobu:episode:{episode_id}:end -->"
-    if start in existing_raw and end in existing_raw[existing_raw.index(start) + len(start):]:
-        return memory_path
 
     bullets: list[str] = []
     for entry in memory_entries:
@@ -318,12 +320,15 @@ def _update_memory_md(
             seen.add(line)
             deduped.append(line)
 
-    _backup_memory_md(memory_path, home_path / "_versions")
-
     section_lines = [start, f"## Consolidated {date_label} ({episode_id})", *deduped, end]
     addition = "\n".join(section_lines)
-    updated = f"{existing_raw}\n\n{addition}\n"
-    _atomic_write_text(memory_path, updated)
+    if start in existing_raw and end in existing_raw[existing_raw.index(start) + len(start):]:
+        updated = existing_raw[:existing_raw.index(start)] + addition + existing_raw[existing_raw.index(end, existing_raw.index(start)) + len(end):]
+    else:
+        updated = f"{existing_raw}\n\n{addition}\n"
+    if updated != existing_raw:
+        _backup_memory_md(memory_path, home_path / "_versions")
+        _atomic_write_text(memory_path, updated)
     return memory_path
 
 
@@ -358,10 +363,12 @@ def consolidate_episode(
     if run and date_label != run["date_label"]:
         raise ValueError("date_str conflicts with prepared consolidation")
     journal_path = _journal_path(home_path, date_label)
-    if run is None:
+    watermark = store.turn_watermark(ep_id) if run is None or not run["applied"] else None
+    refresh = run is not None and not run["applied"] and json.loads(run["payload_json"]).get("turn_watermark") != watermark
+    if run is None or refresh:
         memory_path = home_path / "soul" / "MEMORY.md"
         existing_memory = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
-        turns = store.get_turns(ep_id, limit=max(1, int(turn_limit)))
+        turns = store.get_turns(ep_id, limit=max(1, watermark[0] if refresh else int(turn_limit)))
         user_prompt = _build_user_prompt(ep_id, turns, existing_memory)
 
         raw_output = engine.complete_json(_CONSOLIDATOR_SYSTEM_PROMPT, user_prompt)
@@ -410,7 +417,7 @@ def consolidate_episode(
         store.prepare_consolidation_run(ep_id, date_label, {
             "date_label": date_label, "summary": summary, "new_facts": new_facts,
             "open_loops": open_loops, "memory_entries": _normalize_memory_entries(parsed.get("memory_entries")),
-            "created_at": now_iso,
+            "created_at": now_iso, "turn_watermark": watermark,
         })
 
     with store.commit_consolidation_transaction(ep_id, close_episode=close_episode) as run:
@@ -518,7 +525,9 @@ def compact_memory(
     existing_raw = memory_path.read_text(encoding="utf-8") if memory_path.exists() else ""
     before_chars = len(existing_raw)
 
-    facts = store.list_facts(limit=300)
+    memory_sha = hashlib.sha256(existing_raw.encode("utf-8")).hexdigest()
+    facts, facts_fingerprint = store.facts_snapshot()
+    facts = facts[:300]
     valid_fact_ids: set[int] = {
         f["id"]
         for f in facts
@@ -581,28 +590,14 @@ def compact_memory(
         )
 
     backup_path: Path | None = None
-    memory_written = False
-    if has_memory_update:
-        backup_path = _backup_memory_md(memory_path, home_path / "_versions")
-        _atomic_write_text(memory_path, preview_memory_md)
-        memory_written = True
+    with store.commit_compaction_transaction(
+        memory_path, memory_sha, facts_fingerprint, remove_fact_ids, upsert_facts,
+    ) as saved_facts:
+        if has_memory_update:
+            backup_path = _backup_memory_md(memory_path, home_path / "_versions")
+            _atomic_write_text(memory_path, preview_memory_md)
 
-    removed_ids: list[int] = []
-    for fid in remove_fact_ids:
-        if store.delete_fact(fid):
-            removed_ids.append(fid)
-
-    saved_facts: list[dict[str, Any]] = []
-    for fact in upsert_facts:
-        saved = store.upsert_fact(
-            key=fact["key"],
-            value=fact["value"],
-            confidence=fact["confidence"],
-            source_episode="compaction",
-        )
-        saved_facts.append(saved)
-
-    applied = memory_written or bool(saved_facts) or bool(removed_ids)
+    applied = has_memory_update or bool(saved_facts) or bool(remove_fact_ids)
     return CompactionResult(
         applied=applied,
         dry_run=False,
@@ -611,7 +606,7 @@ def compact_memory(
         after_chars=after_chars,
         backup_path=backup_path,
         updated_facts=saved_facts,
-        removed_fact_ids=removed_ids,
+        removed_fact_ids=remove_fact_ids,
         preview_memory_md=preview_memory_md,
     )
 

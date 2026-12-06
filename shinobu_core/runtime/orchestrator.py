@@ -736,15 +736,15 @@ class Orchestrator:
 
     def _transition_state(self, new_state: str, episode_id: str) -> Event | None:
         with self._meta_lock:
-            if self._state == new_state:
+            if self._state == new_state or (new_state == "idle" and self._in_flight_turns > 1):
                 return None
             prev = self._state
             self._state = new_state
-        return self._make_event(
-            "state_changed",
-            {"from": prev, "to": new_state},
-            episode_id,
-        )
+            event = Event(
+                "state_changed", {"from": prev, "to": new_state}, ts=_utc_now_iso(), episode_id=episode_id,
+            )
+        self._emit_hook(event.kind, event)
+        return event
 
     def cancel_active_turns(self) -> int:
         """Signal all in-flight turns to cancel and forward cancellation to the engine."""
@@ -1190,12 +1190,9 @@ class Orchestrator:
                 self.store.append_turn_batch(ep_id, pending_turns)
                 self._touch_activity(ep_id)
 
-            with self._meta_lock:
-                should_idle = self._in_flight_turns <= 1
-            if should_idle:
-                idle_ev = self._transition_state("idle", ep_id)
-                if idle_ev is not None:
-                    yield idle_ev
+            idle_ev = self._transition_state("idle", ep_id)
+            if idle_ev is not None:
+                yield idle_ev
 
             yield self._make_event(
                 "done",
@@ -1214,12 +1211,9 @@ class Orchestrator:
             raise
         except Exception as exc:
             yield self._make_event("error", {"error": str(exc)}, ep_id)
-            with self._meta_lock:
-                should_idle = self._in_flight_turns <= 1
-            if should_idle:
-                idle_ev = self._transition_state("idle", ep_id)
-                if idle_ev is not None:
-                    yield idle_ev
+            idle_ev = self._transition_state("idle", ep_id)
+            if idle_ev is not None:
+                yield idle_ev
             raise
         finally:
             with self._meta_lock:

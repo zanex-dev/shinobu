@@ -225,6 +225,45 @@ class TestPetStateMachineAndHeartbeat(unittest.TestCase):
 
 
 class TestDaemonServer(unittest.TestCase):
+    def test_delayed_idle_cannot_overwrite_new_turn(self) -> None:
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            old = self.orch.send_message("first")
+            for event in old:
+                if event.kind == EventKind.STATE_CHANGED and event.payload.get("to") == "idle":
+                    stale = event
+                else:
+                    daemon.publish_event(event)
+            live = self.orch.send_message("second")
+            try:
+                daemon.publish_event(next(live))
+                with patch.object(daemon.broker, "publish") as publish:
+                    daemon.publish_event(stale)
+                    for field in ("state", "to", "to_state", "new_state"):
+                        daemon.publish_event(Event(EventKind.STATE_CHANGED, {field: " IDLE "}))
+                    publish.assert_not_called()
+                self.assertEqual((self.orch._in_flight_turns, self.orch.state, self.sm.state),
+                                 (1, "thinking", "thinking"))
+                for event in live:
+                    daemon.publish_event(event)
+            finally:
+                handler = object.__new__(daemon._httpd.RequestHandlerClass)
+                handler.server = daemon._httpd
+                handler._finish_chat(live)
+            self.assertEqual((self.orch._in_flight_turns, self.orch.state, self.sm.state), (0, "idle", "idle"))
+            daemon._mcp_backend.chat("MCP round")
+            self.assertEqual((self.orch.state, self.sm.state), ("idle", "idle"))
+
+    def test_compaction_conflict_returns_409_without_success_event(self) -> None:
+        with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
+            for detail, status, error in (("memory changed during compaction; please retry", 409, "memory_compact_conflict"),
+                                          ("engine failed", 500, "memory_compact_failed")):
+                with patch("shinobu_core.server.daemon.compact_memory", side_effect=RuntimeError(detail)), \
+                        patch.object(daemon, "publish_event") as publish:
+                    code, body = _http_json(daemon.url + "/api/memory/compact", method="POST",
+                                            token=daemon.token, body={"dry_run": False})
+                self.assertEqual((code, body), (status, {"error": error, "detail": detail}))
+                publish.assert_not_called()
+
     def test_stale_cancellation_preserves_new_turn_and_episode(self) -> None:
         with DaemonServer(self.orch, self.sm, home=self.home) as daemon:
             handler = object.__new__(daemon._httpd.RequestHandlerClass)

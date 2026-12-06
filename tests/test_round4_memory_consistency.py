@@ -254,6 +254,110 @@ class TestConsolidationRecovery(unittest.TestCase):
             "open_loops": ["follow up", "follow up"], "memory_entries": ["keep tea"],
         }))
 
+    def test_compaction_rejects_concurrent_changes(self) -> None:
+        memory = self.home / "soul" / "MEMORY.md"
+        memory.parent.mkdir()
+        memory.write_text("original", encoding="utf-8")
+        for i in range(301):
+            self.store.upsert_fact(str(i), "original")
+        for change in ("consolidation", "memory", "facts"):
+            with self.subTest(change=change), ThreadPoolExecutor(max_workers=1) as pool:
+                entered, release = threading.Event(), threading.Event()
+                def infer(*args):
+                    self.assertFalse(self.store._lock._is_owned())
+                    entered.set()
+                    self.assertTrue(release.wait(5))
+                    return {"compacted_memory_md": "stale", "remove_fact_ids": [301],
+                            "upsert_facts": [{"key": "tea", "value": "stale"}]}
+                future = pool.submit(consolidator.compact_memory, self.home, self.store,
+                                     Mock(complete_json=infer))
+                try:
+                    self.assertTrue(entered.wait(5))
+                    with MemoryStore(self.home / "memory.db") as other:
+                        if change == "consolidation":
+                            consolidate_episode(self.home, other, self.engine, "ep")
+                        elif change == "memory":
+                            memory.write_text("manual update", encoding="utf-8")
+                        else:
+                            other.upsert_fact("0", "outside the first 300 facts")
+                    before = (memory.read_bytes(), self.store.list_facts(limit=1000),
+                              sorted((self.home / "_versions").glob("*")))
+                finally:
+                    release.set()
+                with self.assertRaisesRegex(RuntimeError, "^memory changed during compaction; please retry$"):
+                    future.result(5)
+                self.assertEqual((memory.read_bytes(), self.store.list_facts(limit=1000),
+                                  sorted((self.home / "_versions").glob("*"))), before)
+
+    def test_failed_plan_refreshes_after_new_turns_and_replaces_blocks(self) -> None:
+        memory = self.home / "soul" / "MEMORY.md"
+        atomic = consolidator._atomic_write_text
+        def infer(system, prompt):
+            self.assertFalse(self.store._lock._is_owned())
+            value = "NEW" if "NEW replaces OLD" in prompt else "OLD"
+            return {"summary": value, "new_facts": [{"key": "tea", "value": value}],
+                    "memory_entries": [value], "open_loops": ["follow up"]}
+        def fail_after_write(path, text):
+            atomic(path, text)
+            if path == memory:
+                raise OSError("injected partial document failure")
+        self.engine.complete_json.side_effect = infer
+        self.store.append_turn("ep", "user", "OLD")
+        with patch.object(consolidator, "_atomic_write_text", side_effect=fail_after_write):
+            with self.assertRaises(OSError):
+                consolidate_episode(self.home, self.store, self.engine, "ep", date_str="2028-02-29", turn_limit=1)
+        self.assertEqual(self.store.get_consolidation_run("ep")["applied"], 0)
+        self.store.append_turn("ep", "user", "NEW replaces OLD")
+        result = consolidate_episode(self.home, self.store, self.engine, "ep", turn_limit=1)
+        self.assertEqual(self.engine.complete_json.call_count, 2)
+        self.assertIn("Episode Transcript:\n[user] OLD\n[user] NEW replaces OLD\n", self.engine.complete_json.call_args.args[1])
+        self.assertEqual((result.summary, self.store.list_facts()[0]["value"]), ("NEW", "NEW"))
+        for path in (memory, result.journal_path):
+            text = path.read_text(encoding="utf-8")
+            self.assertEqual(text.count("<!-- shinobu:episode:ep:start -->"), 1)
+            self.assertIn("NEW", text)
+            self.assertNotIn("OLD", text)
+        self.assertEqual(len(self.store.list_schedules(include_done=True)), 1)
+
+    def test_turn_added_while_planning_cannot_commit_a_stale_watermark(self) -> None:
+        def infer(*args):
+            self.assertFalse(self.store._lock._is_owned())
+            self.store.append_turn("ep", "user", "new while planning")
+            return {"summary": "stale"}
+        self.engine.complete_json.side_effect = infer
+        with self.assertRaisesRegex(RuntimeError, "episode changed during consolidation"):
+            consolidate_episode(self.home, self.store, self.engine, "ep")
+        self.assertIsNone(self.store.get_consolidation_run("ep"))
+        self.assertEqual(self.store.get_episode("ep")["status"], "active")
+        self.assertFalse((self.home / "journals").exists())
+
+    def test_compaction_rolls_back_document_and_facts_on_failure(self) -> None:
+        memory = self.home / "soul" / "MEMORY.md"
+        memory.parent.mkdir()
+        memory.write_text("original", encoding="utf-8")
+        old = self.store.upsert_fact("old", "original")
+        engine = Mock(complete_json=Mock(return_value={"compacted_memory_md": "replacement",
+            "remove_fact_ids": [old["id"]], "upsert_facts": [{"key": "new", "value": "new"}]}))
+        for failure in ("document", "facts", "commit"):
+            with self.subTest(failure=failure):
+                before = self.store.list_facts()
+                if failure != "document":
+                    body = ("SELECT RAISE(ABORT, 'injected failure');" if failure == "facts" else
+                            "INSERT INTO turns (episode_id, role, content, created_at) VALUES ('missing', 'user', 'bad', 'now');")
+                    self.store._conn.execute("CREATE TRIGGER fail_compaction AFTER INSERT ON facts BEGIN " + body + " END")
+                    self.store._conn.execute("PRAGMA defer_foreign_keys=ON")
+                try:
+                    with patch.object(consolidator.os, "replace", side_effect=OSError("injected failure") if failure == "document" else None,
+                                      wraps=consolidator.os.replace):
+                        with self.assertRaises((OSError, sqlite3.IntegrityError)):
+                            consolidator.compact_memory(self.home, self.store, engine)
+                    self.assertEqual(memory.read_text(encoding="utf-8"), "original")
+                    self.assertEqual(self.store.list_facts(), before)
+                    self.assertFalse(self.store._conn.in_transaction)
+                finally:
+                    self.store._conn.execute("DROP TRIGGER IF EXISTS fail_compaction")
+                    self.store._conn.commit()
+
     def test_date_validation_and_direct_journal_bypass(self) -> None:
         for value in ("../../escape", "/escape", "C:\\escape", "\\\\host\\share", " 2028-02-29",
                       "2028-02-29 ", "2028-2-29", "2026-02-30", "２０２８-02-29", "", True, 1, object()):
