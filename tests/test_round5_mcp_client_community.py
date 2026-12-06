@@ -215,6 +215,63 @@ class TestCwdBinaryHijackPrevention(unittest.TestCase):
 
 
 class TestMcpStdioClientResilience(unittest.TestCase):
+    def test_old_reader_cannot_fail_or_dispatch_into_reconnected_requests(self) -> None:
+        code = "import sys,json\nfor line in sys.stdin:\n m=json.loads(line)\n if 'id' in m: print(json.dumps({'id':m['id'],'result':{'ok':True}}),flush=True)"
+        for late in (b"", OSError("old pipe"), b'{"id":2,"result":{"stale":true}}\n'):
+            with self.subTest(late=late):
+                entered, release, sent, stderr_entered = (threading.Event() for _ in range(4))
+                def readline(_limit):
+                    entered.set()
+                    release.wait(5)
+                    if isinstance(late, Exception):
+                        raise late
+                    return late
+                stream = mock.Mock(wraps=io.BytesIO(), readline=mock.Mock(side_effect=readline))
+                def read_stderr(_limit):
+                    stderr_entered.set()
+                    release.wait(5)
+                    return b"stale stderr"
+                stderr = mock.Mock(wraps=io.BytesIO(), read=mock.Mock(side_effect=read_stderr))
+                client = McpStdioClient(McpServerConfig(name="generation", command=sys.executable,
+                    args=["-u", "-c", code], timeout_sec=2))
+                client._proc = mock.Mock(stdin=None, stdout=stream, stderr=stderr, poll=mock.Mock(return_value=0))
+                old = threading.Thread(target=client._reader_loop, daemon=True)
+                client._reader_thread = old
+                old_stderr = threading.Thread(target=client._stderr_loop, daemon=True)
+                client._stderr_thread = old_stderr
+                results = []
+                requester = None
+                try:
+                    old.start()
+                    old_stderr.start()
+                    self.assertTrue(entered.wait(1))
+                    self.assertTrue(stderr_entered.wait(1))
+                    client.close()
+                    client.connect()
+                    send = client._send_frame
+                    with mock.patch.object(client, "_send_frame", side_effect=lambda *a, **k: sent.set()) as sending:
+                        requester = threading.Thread(target=lambda: results.append(client.request("ping")), daemon=True)
+                        requester.start()
+                        self.assertTrue(sent.wait(1))
+                        release.set()
+                        old.join(1)
+                        old_stderr.join(1)
+                        self.assertFalse(old.is_alive())
+                        self.assertEqual(len(client._pending), 1)
+                        self.assertIsNone(client._eof_error)
+                        self.assertEqual(client._recent_stderr(), "")
+                        send(*sending.call_args.args, **sending.call_args.kwargs)
+                        requester.join(1)
+                    self.assertEqual(results, [{"ok": True}])
+                    stream.close.assert_called()
+                finally:
+                    release.set()
+                    old.join(1)
+                    old_stderr.join(1)
+                    client.close()
+                    if requester is not None:
+                        requester.join(1)
+
     def test_blocked_pipe_timeout_notify_and_concurrent_close(self) -> None:
         code = (
             "import json, sys, time\n"

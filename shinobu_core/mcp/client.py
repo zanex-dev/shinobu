@@ -258,6 +258,7 @@ class McpStdioClient:
         self.protocol_version: str = ""
 
         self._proc: subprocess.Popen[bytes] | None = None
+        self._conn_gen = 0
         self._reader_thread: threading.Thread | None = None
         self._stderr_thread: threading.Thread | None = None
         self._writer_thread: threading.Thread | None = None
@@ -287,8 +288,12 @@ class McpStdioClient:
                 return ""
             return bytes(self._stderr_buf).decode("utf-8", errors="replace").strip()
 
-    def _fail_all_pending(self, exc: Exception) -> None:
+    def _fail_all_pending(self, exc: Exception, *, conn_gen: int | None = None, proc: Any = None) -> None:
         with self._pending_lock:
+            if conn_gen is not None and (
+                conn_gen != self._conn_gen or self._proc is not proc or self._closed
+            ):
+                return
             self._eof_error = exc
             pending_items = list(self._pending.values())
             self._pending.clear()
@@ -296,16 +301,19 @@ class McpStdioClient:
             waiter.error = exc
             waiter.event.set()
 
-    def _reader_loop(self) -> None:
-        proc = self._proc
+    def _reader_loop(self, conn_gen: int | None = None, proc: Any = None) -> None:
+        conn_gen = self._conn_gen if conn_gen is None else conn_gen
+        proc = self._proc if proc is None else proc
         stdout = proc.stdout if proc is not None else None
         if stdout is None:
-            self._fail_all_pending(McpClientError("MCP server stdout is unavailable"))
+            self._fail_all_pending(McpClientError("MCP server stdout is unavailable"), conn_gen=conn_gen, proc=proc)
             return
 
         try:
-            while self._proc is proc and not self._closed:
+            while conn_gen == self._conn_gen and self._proc is proc and not self._closed:
                 raw_line = stdout.readline(MAX_FRAME_BYTES + 1)
+                if conn_gen != self._conn_gen or self._proc is not proc or self._closed:
+                    return
                 if not raw_line:
                     break
                 if len(raw_line) > MAX_FRAME_BYTES:
@@ -337,13 +345,16 @@ class McpStdioClient:
                     continue
 
                 with self._pending_lock:
+                    if conn_gen != self._conn_gen or self._proc is not proc or self._closed:
+                        return
                     waiter = self._pending.pop(msg_id, None)
                 if waiter is not None:
                     waiter.response = msg
                     waiter.event.set()
         except Exception as exc:
             self._fail_all_pending(
-                McpClientError(f"MCP server {self.config.name!r} stdout read error: {exc}")
+                McpClientError(f"MCP server {self.config.name!r} stdout read error: {exc}"),
+                conn_gen=conn_gen, proc=proc,
             )
             return
         finally:
@@ -356,20 +367,24 @@ class McpStdioClient:
         if stderr_hint:
             detail = f"{detail}; stderr={stderr_hint[:300]}"
         self._fail_all_pending(
-            McpClientError(f"MCP server {self.config.name!r} disconnected ({detail})")
+            McpClientError(f"MCP server {self.config.name!r} disconnected ({detail})"),
+            conn_gen=conn_gen, proc=proc,
         )
 
-    def _stderr_loop(self) -> None:
-        proc = self._proc
+    def _stderr_loop(self, conn_gen: int | None = None, proc: Any = None) -> None:
+        conn_gen = self._conn_gen if conn_gen is None else conn_gen
+        proc = self._proc if proc is None else proc
         stderr = proc.stderr if proc is not None else None
         if stderr is None:
             return
         try:
-            while self._proc is proc and not self._closed:
+            while conn_gen == self._conn_gen and self._proc is proc and not self._closed:
                 chunk = stderr.read(1024)
                 if not chunk:
                     break
                 with self._stderr_lock:
+                    if conn_gen != self._conn_gen or self._proc is not proc or self._closed:
+                        return
                     self._stderr_buf.extend(chunk)
                     if len(self._stderr_buf) > _MAX_STDERR_BYTES:
                         del self._stderr_buf[: len(self._stderr_buf) - _MAX_STDERR_BYTES]
@@ -536,13 +551,8 @@ class McpStdioClient:
         if cwd is not None and not Path(cwd).is_dir():
             raise McpClientError(f"Configured cwd does not exist: {cwd!r}")
 
-        self._closed = False
-        self._eof_error = None
-        with self._stderr_lock:
-            self._stderr_buf.clear()
-
         try:
-            self._proc = subprocess.Popen(
+            proc = subprocess.Popen(
                 cmd,
                 stdin=subprocess.PIPE,
                 stdout=subprocess.PIPE,
@@ -558,13 +568,22 @@ class McpStdioClient:
                 f"Failed to spawn MCP server {self.config.name!r} ({resolved!r}): {exc}"
             ) from exc
 
+        with self._pending_lock:
+            self._conn_gen += 1
+            self._proc = proc
+            self._closed = False
+            self._eof_error = None
+        with self._stderr_lock:
+            self._stderr_buf.clear()
         self._reader_thread = threading.Thread(
             target=self._reader_loop,
+            args=(self._conn_gen, proc),
             name=f"mcp-stdout-{self.config.name}",
             daemon=True,
         )
         self._stderr_thread = threading.Thread(
             target=self._stderr_loop,
+            args=(self._conn_gen, proc),
             name=f"mcp-stderr-{self.config.name}",
             daemon=True,
         )

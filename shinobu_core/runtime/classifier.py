@@ -418,12 +418,47 @@ class ModelComplexityClassifier:
             return sorted(available, key=lambda ch: (self._ema_ms.get(ch, 9999.0), ch != "api"))
 
     def _call_api_once(self, prompt_text: str) -> str:
+        deadline = time.monotonic() + self.api_timeout_sec
+        done, cancel_event = threading.Event(), threading.Event()
+        outcome: dict[str, Any] = {}
+
+        def run() -> None:
+            try:
+                outcome["text"] = self._invoke_api_sync(prompt_text, deadline, cancel_event, outcome)
+            except Exception as exc:
+                outcome["error"] = exc
+            finally:
+                self._remote_slot.release()
+                done.set()
+
+        try:
+            threading.Thread(target=run, name="shinobu-classifier-api", daemon=True).start()
+        except Exception:
+            self._remote_slot.release()
+            raise
+        if not done.wait(timeout=self.api_timeout_sec) or time.monotonic() >= deadline:
+            cancel_event.set()
+            try:
+                sock = outcome.get("socket")
+                if sock is not None:
+                    sock.shutdown(2)  # Wake a buffered read before closing its response.
+                resp = outcome.get("response")
+                if resp is not None:
+                    resp.close()
+            except (OSError, ValueError):
+                logger.debug("Classifier response cancellation failed", exc_info=True)
+            raise TimeoutError("API classifier exceeded its wall clock deadline")
+        if "error" in outcome:
+            raise outcome["error"]
+        return outcome["text"]
+
+    def _invoke_api_sync(
+        self, prompt_text: str, deadline: float, cancel_event: threading.Event, outcome: dict[str, Any],
+    ) -> str:
         if self._api_caller is not None:
             return self._api_caller(CLASSIFIER_SYSTEM_PROMPT, prompt_text, self.api_timeout_sec)
 
-        deadline = time.monotonic() + self.api_timeout_sec
         token = self._resolve_bearer_token(self.api_timeout_sec)
-        remaining = min(self.api_timeout_sec, max(0.05, deadline - time.monotonic()))
 
         headers: dict[str, str] = {
             "Content-Type": "application/json",
@@ -451,8 +486,28 @@ class ModelComplexityClassifier:
             headers=headers,
             method="POST",
         )
+        remaining = deadline - time.monotonic()
+        if cancel_event.is_set() or remaining <= 0:
+            raise TimeoutError("API classifier deadline expired before connection")
         with urllib.request.urlopen(req, timeout=remaining) as resp:
-            raw_bytes = resp.read()
+            outcome["response"] = resp
+            sock = getattr(getattr(getattr(resp, "fp", None), "raw", None), "_sock", None)
+            outcome["socket"] = sock
+            raw_bytes = bytearray()
+            while getattr(resp, "length", None) != 0:
+                remaining = deadline - time.monotonic()
+                if cancel_event.is_set() or remaining <= 0:
+                    raise TimeoutError("API classifier response deadline expired")
+                if sock is not None and sock.fileno() != -1:
+                    sock.settimeout(remaining)
+                chunk = resp.read1(4096)
+                if cancel_event.is_set() or time.monotonic() >= deadline:
+                    raise TimeoutError("API classifier response deadline expired")
+                raw_bytes.extend(chunk)
+                if len(raw_bytes) > 256 * 1024:
+                    raise ValueError("Classifier API response exceeds 256 KiB")
+                if not chunk or getattr(resp, "length", None) == 0:
+                    break
         parsed = json.loads(raw_bytes.decode("utf-8", errors="replace"))
         if not isinstance(parsed, dict):
             raise ValueError("Non-object JSON returned from classifier API")
@@ -586,10 +641,7 @@ class ModelComplexityClassifier:
             )
             try:
                 if channel == "api":
-                    try:
-                        raw_output = self._call_api_once(prompt_text)
-                    finally:
-                        self._remote_slot.release()
+                    raw_output = self._call_api_once(prompt_text)
                 else:
                     raw_output = self._call_agy_once(prompt_text)
                 classified_effort, parsed_reason = parse_classified_effort(raw_output)

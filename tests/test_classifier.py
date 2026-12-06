@@ -422,6 +422,81 @@ class TestModelComplexityClassifier(unittest.TestCase):
         self.assertEqual((result.backend, result.effort), ("fallback", "medium"))
         self.assertEqual(clf.classify("Analyze scheduler").backend, "agy")
 
+    def test_api_content_length_success_and_drip_deadline(self) -> None:
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+        finished = threading.Event()
+        class Handler(BaseHTTPRequestHandler):
+            def do_POST(self):
+                body = b'{"choices":[{"message":{"content":"high"}}]}' + b" " * 30
+                chunk_size = 3 if self.path == "/chat/completions" else len(body)
+                self.send_response(200)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                try:
+                    for i in range(0, len(body), chunk_size):
+                        self.wfile.write(body[i:i + chunk_size])
+                        self.wfile.flush()
+                        time.sleep(0.02 if chunk_size == 3 else 0)
+                except OSError:
+                    return
+                finally:
+                    finished.set()
+
+            def log_message(self, *_args):
+                return
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        serving = threading.Thread(target=server.serve_forever, daemon=True)
+        serving.start()
+        self.addCleanup(serving.join, 1)
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        clf = ModelComplexityClassifier(backend="api", api_model="test",
+            api_base_url=f"http://127.0.0.1:{server.server_port}", api_timeout_sec=0.06)
+        start = time.monotonic()
+        result = clf.classify("Analyze scheduler", current_effort="medium")
+        self.assertLess(time.monotonic() - start, 0.25)
+        self.assertEqual((result.backend, result.effort), ("fallback", "medium"))
+        ema = clf.ema_ms
+        self.assertTrue(finished.wait(1))
+        self.assertEqual(clf.ema_ms, ema)
+        clf.api_base_url += "/complete"
+        clf.api_timeout_sec = 0.6
+        completed = clf.classify("Analyze scheduler")
+        self.assertEqual((completed.backend, completed.effort, completed.reason), ("api", "high", "classified_high"))
+        self.assertLess(clf.ema_ms["api"], ema["api"])
+        response = _FakeHttpResponse({"choices": [{"message": {"content": "high"}}], "padding": "x" * (256 * 1024)})
+        with mock.patch("urllib.request.urlopen", return_value=response):
+            self.assertIn("ValueError", clf.classify("Analyze scheduler").reason)
+        self.assertTrue(response.closed)
+
+    def test_api_late_worker_holds_slot_and_start_failure_recovers(self) -> None:
+        from concurrent.futures import ThreadPoolExecutor
+        release, workers = threading.Event(), []
+        def api(*_args):
+            workers.append(threading.current_thread())
+            release.wait(2)
+            return "high"
+        clf = ModelComplexityClassifier(backend="api", api_caller=api, api_timeout_sec=0.06)
+        try:
+            self.assertEqual(clf.classify("Analyze scheduler").backend, "fallback")
+            ema = clf.ema_ms
+            with ThreadPoolExecutor(max_workers=4) as callers:
+                busy = list(callers.map(lambda _: clf.classify("Analyze scheduler"), range(4)))
+            self.assertEqual(len(busy), 4)
+            self.assertTrue(all("remote_busy" in result.reason for result in busy))
+            self.assertEqual(len(workers), 1)
+        finally:
+            release.set()
+            for worker in workers:
+                worker.join(1)
+        self.assertEqual(clf.ema_ms, ema)
+        for target in ("threading.Thread", "threading.Thread.start"):
+            with mock.patch(target, side_effect=RuntimeError("cannot start")):
+                self.assertEqual(clf.classify("Analyze scheduler").backend, "fallback")
+            self.assertEqual(clf.classify("Analyze scheduler").backend, "api")
+
 
 class TestBuildClassifierFromEnv(unittest.TestCase):
     def _clean_classifier_env(self) -> dict[str, str]:

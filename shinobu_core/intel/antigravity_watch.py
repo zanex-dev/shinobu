@@ -327,21 +327,27 @@ class AntigravityIntelWatcher:
             if detail is None:
                 continue
             posts, gist = detail
-            seen = {_number(post.get("post_number")) for post in posts}
-            max_seen = max(seen, default=0)
-            if highest > max_seen:
-                tail = self._read_source(f"{entry['url']}/{highest}.json", _topic_detail, errors)
-                if tail is not None:
-                    tail_posts, tail_gist = tail
-                    for post in tail_posts:
-                        number = _number(post.get("post_number"))
-                        if number not in seen:
-                            posts.append(post)
-                            seen.add(number)
-                    max_seen = max(seen, default=0)
-                    gist = tail_gist or gist
+            by_num = {_number(p.get("post_number")): p for p in posts if _number(p.get("post_number"))}
+            contiguous = 0 if replay else previous
+            for page in range(5):
+                while contiguous + 1 in by_num:
+                    contiguous += 1
+                if contiguous >= highest or page == 4:
+                    break
+                next_target = contiguous + 1
+                window = self._read_source(f"{entry['url']}/{next_target}.json", _topic_detail, errors)
+                if window is None:
+                    break
+                window_posts, window_gist = window
+                numbers = [_number(p.get("post_number")) for p in window_posts if _number(p.get("post_number"))]
+                if (not numbers or numbers != sorted(set(numbers))
+                        or max(numbers) <= contiguous or min(numbers) > next_target + 1):
+                    break
+                by_num.update((_number(p.get("post_number")), p) for p in window_posts if _number(p.get("post_number")))
+                gist = window_gist or gist
+                contiguous = max(numbers)
             replies = []
-            for post in posts:
+            for post in by_num.values():
                 number = _number(post.get("post_number"))
                 if not number or (not replay and number <= previous):
                     continue
@@ -351,7 +357,7 @@ class AntigravityIntelWatcher:
                         replies.append({"post_number": number, "text": reply})
             entry.update({"gist": gist, "replies": replies})
             sections["official_forum"].append(entry)
-            official[str(topic["id"])] = max(previous, max_seen)
+            official[str(topic["id"])] = max(previous, contiguous)
 
         recent_ids = {topic["id"] for topic in signals if _recent(topic, now)}
         for topic in signals:

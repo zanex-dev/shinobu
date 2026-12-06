@@ -327,7 +327,7 @@ class IntelDigestTests(unittest.TestCase):
         self.run_digest()
         self.forum(topic(1, "Official update", tags=["announcement"], posts=100))
         self.detail(1, post_stream={"posts": [{"post_number": 1}]})
-        tail = f"{FORUM}/t/1/100.json"
+        next_number = 2
         for response, seen, failed in (
             (TimeoutError("offline"), 1, True),
             ({"post_stream": {"posts": [None]}}, 1, True),
@@ -337,6 +337,10 @@ class IntelDigestTests(unittest.TestCase):
                                         "flair_name": "GoOgLe", "raw": "Recovered reply"}]}}, 100, False),
         ):
             with self.subTest(seen=seen, response=response):
+                tail = f"{FORUM}/t/1/{next_number}.json"
+                if seen > 1:
+                    response["post_stream"]["posts"][:0] = [{"post_number": n} for n in range(next_number, seen)]
+                    self.responses[f"{FORUM}/t/1/{seen + 1}.json"] = {"post_stream": {"posts": []}}
                 self.responses[tail] = response
                 self.calls.clear()
                 result = self.run_digest()
@@ -345,6 +349,7 @@ class IntelDigestTests(unittest.TestCase):
                 self.assertEqual(tail in result["errors"], failed)
                 if seen == 100:
                     self.assertIn("Recovered reply", result["text"])
+                next_number = seen + 1
         self.assertFalse(self.run_digest()["has_updates"])
 
     def test_forum_tail_is_merged_once_and_preserves_gist(self):
@@ -352,6 +357,7 @@ class IntelDigestTests(unittest.TestCase):
         opening = {"post_number": 1, "user_id": 21, "admin": True, "raw": "Opening"}
         self.detail(1, ai_topic_gist="First-page gist", post_stream={"posts": [opening]})
         tail = f"{FORUM}/t/1/100.json"
+        self.responses[f"{FORUM}/t/1/2.json"] = {"post_stream": {"posts": [{"post_number": n} for n in range(2, 100)]}}
         self.responses[tail] = {"post_stream": {"posts": [
             opening, {"post_number": 100, "user_id": 21, "admin": True, "raw": "Latest reply"},
         ]}}
@@ -362,6 +368,52 @@ class IntelDigestTests(unittest.TestCase):
         self.assertIn("Latest reply", result["text"])
         self.assertEqual(json.loads(self.state.read_text(encoding="utf-8"))["forum"]["official"]["1"], 100)
         self.assertEqual(self.calls.count((tail, 8.0)), 1)
+
+    def test_forum_pages_cover_middle_and_resume_without_skipping(self):
+        url = f"{FORUM}/t/1"
+        def page(start, stop):
+            return {"post_stream": {"posts": [
+                {"post_number": n, "user_id": 21, "admin": True,
+                 "raw": "Middle official reply" if n == 50 else ""}
+                for n in range(start, stop + 1)]}}
+        self.forum(topic(1, "Paged update", tags=["announcement"], posts=100))
+        self.responses[f"{url}/2.json"] = page(2, 20)
+        for mode in ("success", "failure", "budget", "tail", "deleted", "single_tail", "single_window", "centered"):
+            with self.subTest(mode=mode):
+                self.responses[f"{url}.json"] = page(1, 1 if mode.startswith("single_") else 20)
+                self.watcher._write_state({"forum": {"official": {"1": 20}}})
+                for start in (21, 41, 61, 81):
+                    self.responses[f"{url}/{start}.json"] = page(start, start + 19)
+                if mode == "failure":
+                    self.responses[f"{url}/21.json"] = TimeoutError("middle offline")
+                elif mode == "budget":
+                    for n in range(21, 26):
+                        self.responses[f"{url}/{n}.json"] = page(n, n)
+                elif mode == "tail":
+                    self.responses[f"{url}/21.json"] = page(81, 100)
+                elif mode == "deleted":
+                    self.responses[f"{url}/21.json"] = page(22, 40)
+                elif mode == "centered":
+                    self.responses[f"{url}/21.json"] = page(11, 30)
+                    del self.responses[f"{url}/21.json"]["post_stream"]["posts"][10]
+                    self.responses[f"{url}/31.json"] = page(31, 60)
+                self.responses[f"{url}/100.json"] = page(100 if mode == "single_tail" else 81, 100)
+                self.calls.clear()
+                result = self.run_digest()
+                self.assertIn((f"{url}/21.json", 8.0), self.calls)
+                water = json.loads(self.state.read_text(encoding="utf-8"))["forum"]["official"]["1"]
+                self.assertLessEqual(len([u for u, _ in self.calls if u.startswith(url + "/")]), 4)
+                if mode in ("success", "deleted", "single_tail", "single_window", "centered"):
+                    self.assertIn("Middle official reply", result["text"])
+                    self.assertEqual(water, 100)
+                    before = self.state.read_bytes()
+                    self.assertIn("Middle official reply", self.run_digest(ignore_watermark=True, mark_seen=False)["text"])
+                    self.assertEqual(self.state.read_bytes(), before)
+                    self.assertFalse(self.run_digest()["has_updates"])
+                else:
+                    self.assertEqual(water, 24 if mode == "budget" else 20)
+                    self.responses[f"{url}/{water + 1}.json"] = page(water + 1, 80)
+                    self.assertIn("Middle official reply", self.run_digest()["text"])
 
     def test_community_filters_weak_topics_and_labels_resonance_and_heat(self):
         self.run_digest()
