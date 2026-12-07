@@ -10,8 +10,10 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import patch
 
 from shinobu_core.server import cli as cli_mod
+from shinobu_core.ui import avatar_installer as installer
 from shinobu_core.ui.avatar import (
     ACTIVE_POINTER_FILENAME,
     AVATARS_DIR_NAME,
@@ -27,6 +29,104 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 class AvatarInstallerTest(unittest.TestCase):
+    def test_backup_reserves_name_exclusively_and_flushes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            target = root / "idle.svg"
+            target.write_bytes(b"original")
+            versions = root / "_versions"
+            real_open = Path.open
+
+            def competing_open(path, mode="r", *args, **kwargs):
+                if mode == "xb" and path.name == "idle_v1.svg":
+                    with real_open(path, "wb") as fh:
+                        fh.write(b"reserved by another writer")
+                    raise FileExistsError(path)
+                return real_open(path, mode, *args, **kwargs)
+
+            with patch.object(Path, "open", competing_open), patch.object(
+                installer.os, "fsync", wraps=installer.os.fsync
+            ) as sync:
+                backup = installer._backup_file_non_destructive(target, versions, "idle")
+            self.assertEqual(backup.name, "idle_v2.svg")
+            self.assertEqual(backup.read_bytes(), b"original")
+            self.assertEqual((versions / "idle_v1.svg").read_bytes(), b"reserved by another writer")
+            sync.assert_called_once()
+
+    def test_atomic_replace_failure_preserves_assets_and_json(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            src = root / "source"
+            src.mkdir()
+            sprite = src / "idle.svg"
+            sprite.write_bytes(b"original")
+            home = root / "home"
+            result = apply_avatar_pack(src, home=home)
+            target = Path(result["pack_dir"]) / "idle.svg"
+            sprite.write_bytes(b"replacement")
+            with patch.object(installer.os, "replace", side_effect=OSError("replace failed")):
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    apply_avatar_pack(src, home=home, force=True)
+                manifest = Path(result["manifest_path"])
+                original = manifest.read_bytes()
+                with self.assertRaisesRegex(OSError, "replace failed"):
+                    installer._write_json_non_destructive(manifest, {}, home / "_versions", "manifest")
+            self.assertEqual(target.read_bytes(), b"original")
+            self.assertEqual(manifest.read_bytes(), original)
+            self.assertEqual((home / "_versions" / "avatars_custom_idle_v1.svg").read_bytes(), b"original")
+            self.assertEqual(sorted(p.name for p in target.parent.iterdir()), ["idle.svg", "manifest.json"])
+
+    def test_source_file_and_assets_directory_cannot_escape(self) -> None:
+        for directory_link in (False, True):
+            with self.subTest(directory_link=directory_link), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "source"
+                src.mkdir()
+                outside = root / "outside"
+                outside.mkdir()
+                (outside / "idle.svg").write_bytes(b"outside")
+                link = src / ("assets" if directory_link else "idle.svg")
+                if directory_link:
+                    link.mkdir()
+                else:
+                    link.write_bytes(b"placeholder")
+                real_resolve = Path.resolve
+
+                def escaped_resolve(path, *args, **kwargs):
+                    if path == link:
+                        return outside if directory_link else outside / "idle.svg"
+                    return real_resolve(path, *args, **kwargs)
+
+                with patch.object(Path, "resolve", escaped_resolve):
+                    with self.assertRaisesRegex(ValueError, "escapes"):
+                        apply_avatar_pack(src, home=root / "home")
+                self.assertFalse((root / "home").exists())
+
+    def test_destination_links_cannot_escape_before_any_write(self) -> None:
+        for relative in ("avatars", "avatars/custom", "_versions", "avatars/custom/idle.svg",
+                         "avatars/custom/manifest.json", "avatars/active.json"):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp)
+                src = root / "source"
+                src.mkdir()
+                (src / "idle.svg").write_bytes(b"new")
+                outside = root / "outside"
+                outside.mkdir()
+                original = outside / "original"
+                original.write_bytes(b"keep")
+                link = root / "home" / relative
+                link.parent.mkdir(parents=True, exist_ok=True)
+                real_resolve = Path.resolve
+
+                def escaped_resolve(path, *args, **kwargs):
+                    return original if path == link else real_resolve(path, *args, **kwargs)
+
+                with patch.object(Path, "resolve", escaped_resolve):
+                    with self.assertRaisesRegex(ValueError, "escapes"):
+                        apply_avatar_pack(src, home=root / "home", force=True)
+                self.assertEqual(sorted(p.name for p in outside.iterdir()), ["original"])
+                self.assertEqual(original.read_bytes(), b"keep")
+
     def test_scan_copy_manifest_and_active_pointer(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)

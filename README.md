@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="SHINOBU (忍野忍) — Zero-Dependency Companion Microkernel" width="100%" />
+  <img src="assets/banner.svg" alt="SHINOBU — Zero-Dependency Companion Microkernel" width="100%" />
 </p>
 
 <h1 align="center">Shinobu (<code>shinobu-core</code>)</h1>
@@ -23,6 +23,8 @@
 ---
 
 Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. Change the complete shell, theme, wallpaper, or Live2D/VRM stage while keeping the backend soul and memory. Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md). `/ui` always opens the built-in rescue console. The frontend protocol documents and manifest template are **CC0-1.0 OR MIT**; runtime source remains **PolyForm-Noncommercial-1.0.0**.
+
+See [asynchronous workflow patterns](docs/ASYNC_WORKFLOW_PATTERNS.md) and the independent [opt-in examples](extras/): local read-only ledger reminders and stateless HTTP distillation. They are excluded from the core package, register nothing by default, and document their read/write boundaries.
 
 ## 🔒 Zero-Trust Security Self-Verification (Audit in 3 Seconds)
 

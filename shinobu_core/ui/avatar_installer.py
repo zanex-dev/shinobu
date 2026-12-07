@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import shutil
+import tempfile
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -84,10 +86,27 @@ def _backup_file_non_destructive(
     version = 1
     while True:
         candidate = versions_dir / f"{backup_prefix}_v{version}{suffix}"
-        if not candidate.exists():
-            shutil.copy2(target, candidate)
+        try:
+            with candidate.open("xb") as backup, target.open("rb") as original:
+                shutil.copyfileobj(original, backup)
+                backup.flush()
+                os.fsync(backup.fileno())
             return candidate
-        version += 1
+        except FileExistsError:
+            version += 1
+
+
+def _atomic_write(target: Path, data: bytes) -> None:
+    """Replace a file only after its sibling temporary file has been flushed."""
+    fd, temporary = tempfile.mkstemp(dir=target.parent, prefix=f".{target.name}.", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(temporary, target)
+    finally:
+        Path(temporary).unlink(missing_ok=True)
 
 
 def _write_json_non_destructive(
@@ -105,7 +124,7 @@ def _write_json_non_destructive(
             return False, None
         backup_path = _backup_file_non_destructive(target, versions_dir, backup_prefix)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_text(text, encoding="utf-8")
+    _atomic_write(target, text.encode("utf-8"))
     return True, backup_path
 
 
@@ -115,8 +134,11 @@ def _scan_source_directory(source_dir: Path) -> tuple[dict[str, Path], list[str]
     Returns `(matched_by_key, ignored_filenames)`. Never recurses arbitrarily.
     """
     scan_dirs: list[Path] = [source_dir]
+    source_root = source_dir.resolve()
     assets_sub = source_dir / "assets"
     if assets_sub.is_dir():
+        if not assets_sub.resolve().is_relative_to(source_root):
+            raise ValueError(f"Avatar source escapes its directory: {assets_sub}")
         scan_dirs.append(assets_sub)
 
     matched: dict[str, Path] = {}
@@ -125,6 +147,8 @@ def _scan_source_directory(source_dir: Path) -> tuple[dict[str, Path], list[str]
     for directory in scan_dirs:
         entries = sorted(directory.iterdir(), key=lambda p: p.name.lower())
         for entry in entries:
+            if not entry.resolve().is_relative_to(source_root):
+                raise ValueError(f"Avatar source escapes its directory: {entry}")
             if not entry.is_file():
                 continue
             if entry.name.lower() in {MANIFEST_FILENAME, ACTIVE_POINTER_FILENAME}:
@@ -165,6 +189,12 @@ def apply_avatar_pack(
     avatars_root = resolved_home / AVATARS_DIR_NAME
     pack_dir = avatars_root / safe_name
     versions_dir = resolved_home / VERSIONS_DIR_NAME
+    manifest_path = pack_dir / MANIFEST_FILENAME
+    active_path = avatars_root / ACTIVE_POINTER_FILENAME
+    home_resolved = resolved_home.resolve()
+    for path in (avatars_root, pack_dir, versions_dir, manifest_path, active_path):
+        if not path.resolve().is_relative_to(home_resolved):
+            raise ValueError(f"Avatar destination escapes home: {path}")
 
     if source is not None and str(source).strip():
         source_dir = Path(source).expanduser()
@@ -173,12 +203,18 @@ def apply_avatar_pack(
     else:
         source_dir = pack_dir
 
-    pack_dir.mkdir(parents=True, exist_ok=True)
-
     same_dir = source_dir.resolve() == pack_dir.resolve()
     matched_files, ignored_files = (
         _scan_source_directory(source_dir) if source_dir.is_dir() else ({}, [])
     )
+    existing_in_pack = matched_files if same_dir else (
+        _scan_source_directory(pack_dir)[0] if pack_dir.is_dir() else {}
+    )
+    for key, src in matched_files.items():
+        target = pack_dir / f"{key}{src.suffix.lower()}"
+        if not target.resolve().is_relative_to(home_resolved):
+            raise ValueError(f"Avatar destination escapes home: {target}")
+    pack_dir.mkdir(parents=True, exist_ok=True)
 
     copied: list[str] = []
     unchanged: list[str] = []
@@ -210,25 +246,23 @@ def apply_avatar_pack(
                     f"avatars_{safe_name}_{key}",
                 )
                 backed_up.append(str(backup))
-                shutil.copy2(src_file, target_file)
+                _atomic_write(target_file, src_file.read_bytes())
                 copied.append(target_name)
             else:
                 protected.append(target_name)
         else:
-            shutil.copy2(src_file, target_file)
+            _atomic_write(target_file, src_file.read_bytes())
             copied.append(target_name)
 
         states_map[key] = target_name
 
     # Preserve already-installed valid assets in `pack_dir` that were not in `source_dir`
     if not same_dir:
-        existing_in_pack, _ = _scan_source_directory(pack_dir)
         for key, existing_file in sorted(existing_in_pack.items()):
             if key not in states_map:
                 rel_posix = existing_file.resolve().relative_to(pack_root_resolved).as_posix()
                 states_map[key] = rel_posix
 
-    manifest_path = pack_dir / MANIFEST_FILENAME
     sorted_states = dict(sorted(states_map.items()))
     existing_manifest: dict[str, Any] | None = None
     if manifest_path.is_file():
@@ -261,7 +295,6 @@ def apply_avatar_pack(
         if manifest_backup is not None:
             backed_up.append(str(manifest_backup))
 
-    active_path = avatars_root / ACTIVE_POINTER_FILENAME
     activated = False
     if states_map or force:
         active_payload: dict[str, Any] = {

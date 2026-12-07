@@ -1,5 +1,5 @@
 <p align="center">
-  <img src="assets/banner.svg" alt="SHINOBU（忍野忍）— 零依赖本地伴生微内核" width="100%" />
+  <img src="assets/banner.svg" alt="SHINOBU — 零依赖本地伴生微内核" width="100%" />
 </p>
 
 <h1 align="center">Shinobu（<code>shinobu-core</code>）</h1>
@@ -22,7 +22,9 @@
 
 ---
 
-忍野忍是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档与 manifest 模板按 **CC0-1.0 OR MIT** 开放，运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
+Shinobu 是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档与 manifest 模板按 **CC0-1.0 OR MIT** 开放，运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
+
+参见[异步工作流模式](docs/ASYNC_WORKFLOW_PATTERNS.md)与独立的 [opt-in 参考件](extras/)：只读账本提醒和无状态 HTTP 蒸馏。示例不进入核心包、默认不注册，各自 README 明确读写边界。
 
 ## 🔒 零信任安全自检（3 秒审完底座）
 
