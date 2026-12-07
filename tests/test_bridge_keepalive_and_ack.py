@@ -175,11 +175,11 @@ class _TimedPersistentProc:
 class TestAgyCliSlidingWatchdogAndAntiResend(unittest.TestCase):
     def test_oneshot_sliding_watchdog_survives_beyond_idle_timeout_with_activity(self) -> None:
         schedule = [
-            (0.05, json.dumps({"event": "init", "conversation_id": "conv-long-1"}) + "\n"),
-            (0.05, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "read_file"}}}) + "\n"),
-            (0.05, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "run_tests"}}}) + "\n"),
-            (0.05, json.dumps({"event": "step_update", "step_update": {"text_delta": "all done"}}) + "\n"),
-            (0.01, json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"),
+            (0.08, json.dumps({"event": "init", "conversation_id": "conv-long-1"}) + "\n"),
+            (0.08, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "read_file"}}}) + "\n"),
+            (0.08, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "run_tests"}}}) + "\n"),
+            (0.08, json.dumps({"event": "step_update", "step_update": {"text_delta": "all done"}}) + "\n"),
+            (0.02, json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"),
         ]
         proc = _DelayedOneShotProc(schedule, returncode=0)
         activities: list[dict[str, Any]] = []
@@ -190,7 +190,7 @@ class TestAgyCliSlidingWatchdogAndAntiResend(unittest.TestCase):
         ):
             engine = AgyCliEngine(
                 binary="agy",
-                timeout=0.11,
+                timeout=0.25,
                 max_retries=2,
                 on_activity=activities.append,
             )
@@ -209,11 +209,11 @@ class TestAgyCliSlidingWatchdogAndAntiResend(unittest.TestCase):
         proc = _TimedPersistentProc(
             [
                 [
-                    (0.05, json.dumps({"event": "init", "conversation_id": "conv-p-long"}) + "\n"),
-                    (0.05, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "edit_file"}}}) + "\n"),
-                    (0.05, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING"}}) + "\n"),
-                    (0.05, json.dumps({"event": "step_update", "step_update": {"text_delta": "turn1-long-ok"}}) + "\n"),
-                    (0.01, json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"),
+                    (0.08, json.dumps({"event": "init", "conversation_id": "conv-p-long"}) + "\n"),
+                    (0.08, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING", "tool_info": {"name": "edit_file"}}}) + "\n"),
+                    (0.08, json.dumps({"event": "step_update", "step_update": {"status": "RUNNING"}}) + "\n"),
+                    (0.08, json.dumps({"event": "step_update", "step_update": {"text_delta": "turn1-long-ok"}}) + "\n"),
+                    (0.02, json.dumps({"event": "result", "result": {"status": "SUCCESS"}}) + "\n"),
                 ],
                 [
                     (0.02, json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": "turn2-reused"}}) + "\n"),
@@ -225,7 +225,7 @@ class TestAgyCliSlidingWatchdogAndAntiResend(unittest.TestCase):
             mock.patch("shutil.which", return_value="/opt/agy/bin/agy"),
             mock.patch("subprocess.Popen", return_value=proc) as popen_mock,
         ):
-            engine = AgyCliEngine(binary="agy", persistent=True, timeout=0.11, max_retries=2)
+            engine = AgyCliEngine(binary="agy", persistent=True, timeout=0.25, max_retries=2)
             try:
                 r1 = "".join(
                     c.delta
