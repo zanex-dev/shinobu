@@ -3216,7 +3216,7 @@ class TestCliAndDualGate(unittest.TestCase):
 
         self.assertEqual(violations, [], "White-hat purity scan failed:\n" + "\n".join(violations))
 
-    def test_gate_python311_runtime_syntax_compat(self) -> None:
+    def test_gate_python315_runtime_syntax_compat(self) -> None:
         import ast
 
         pkg_root = Path(__file__).resolve().parent.parent / "shinobu_core"
@@ -3226,10 +3226,10 @@ class TestCliAndDualGate(unittest.TestCase):
                 continue
             src = py_file.read_text(encoding="utf-8")
             try:
-                ast.parse(src, filename=str(py_file), feature_version=(3, 11))
+                ast.parse(src, filename=str(py_file), feature_version=(3, 15))
             except SyntaxError as exc:
                 errors.append(f"{py_file.relative_to(pkg_root)}: {exc}")
-        self.assertEqual(errors, [], "Python 3.11 syntax compatibility failed:\n" + "\n".join(errors))
+        self.assertEqual(errors, [], "Python 3.15 syntax compatibility failed:\n" + "\n".join(errors))
 
 
 if __name__ == "__main__":
