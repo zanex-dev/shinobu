@@ -69,7 +69,7 @@ class TestFrontendSlot(unittest.TestCase):
         self.assertEqual(select_frontend()["mode"], "builtin")
 
     def test_static_paths_and_symlink_escape(self):
-        self.assertEqual(static_file(self.front, "/?v=1"), self.front / "index.html")
+        self.assertEqual(static_file(self.front, "/?v=1"), (self.front / "index.html").resolve())
         for path in ("/../index.html", "/%2e%2e/index.html", "/%252e%252e/index.html",
                      "/a\\b", "/a:b", "//host/index.html", "/%00", "/missing",
                      "index.html", "https://example.invalid/index.html", "/a%25b"):
