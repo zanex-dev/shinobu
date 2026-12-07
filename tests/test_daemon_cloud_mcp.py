@@ -59,8 +59,11 @@ def _http_call(
                 resp_headers = {k.lower(): v for k, v in resp.headers.items()}
                 return resp.status, resp_headers, resp.read()
         except urllib_error.HTTPError as exc:
-            resp_headers = {k.lower(): v for k, v in exc.headers.items()}
-            return exc.code, resp_headers, exc.read()
+            try:
+                resp_headers = {k.lower(): v for k, v in exc.headers.items()}
+                return exc.code, resp_headers, exc.read()
+            finally:
+                exc.close()
         except (ConnectionAbortedError, ConnectionResetError) as exc:
             last_exc = exc
             time.sleep(0.01)

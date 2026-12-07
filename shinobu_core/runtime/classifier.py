@@ -649,6 +649,12 @@ class ModelComplexityClassifier:
                 self._update_ema_failure(channel, timeout_sec)
                 errors.append(f"{channel}:{type(exc).__name__}")
                 logger.debug("Classifier channel %s failed: %s", channel, exc)
+                close_exc = getattr(exc, "close", None)
+                if callable(close_exc):
+                    try:
+                        close_exc()
+                    except Exception:
+                        pass
                 if channel == "agy" and isinstance(exc, TimeoutError):
                     break
                 continue

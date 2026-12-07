@@ -1049,6 +1049,8 @@ class EdgeNodeServer:
                 detail = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 detail = str(exc.reason)
+            finally:
+                exc.close()
             return 502, {
                 "ok": False,
                 "forwarded": False,
@@ -1297,7 +1299,9 @@ class EdgeNodeClient:
                 self._ever_registered = True
             return True
         except urllib.error.HTTPError as exc:
-            if exc.code == 404:
+            code = exc.code
+            exc.close()
+            if code == 404:
                 with self._lock:
                     self._registered = False
                 self.register()

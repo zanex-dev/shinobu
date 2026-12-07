@@ -186,6 +186,12 @@ class AntigravityIntelWatcher:
             return decode(self._fetch_fn(url, 8.0))
         except Exception as exc:
             errors[url] = f"{type(exc).__name__}: {exc}"
+            close_exc = getattr(exc, "close", None)
+            if callable(close_exc):
+                try:
+                    close_exc()
+                except Exception:
+                    pass
             return None
 
     def _load_state(self, errors: dict[str, str]) -> dict[str, Any]:

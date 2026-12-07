@@ -1103,6 +1103,8 @@ class TelegramBotBridge:
                 err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 err_body = str(exc)
+            finally:
+                exc.close()
             raise TelegramApiError(
                 self._redact_text(
                     f"Telegram file download failed with HTTP {exc.code}: {err_body}"
@@ -1219,6 +1221,8 @@ class TelegramBotBridge:
                 err_body = exc.read().decode("utf-8", errors="replace")
             except Exception:
                 err_body = str(exc)
+            finally:
+                exc.close()
             raise TelegramApiError(
                 self._redact_text(
                     f"Telegram API {method} failed with HTTP {exc.code}: {err_body}"

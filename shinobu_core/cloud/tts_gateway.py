@@ -668,6 +668,12 @@ class EdgeTTSHandler(BaseHTTPRequestHandler):
                 return
             except Exception as exc:
                 fallback_reason = str(exc)[:180]
+                close_exc = getattr(exc, "close", None)
+                if callable(close_exc):
+                    try:
+                        close_exc()
+                    except Exception:
+                        pass
                 backend_tag = "edge-tts-fallback"
                 sys.stdout.write(
                     f"[tts-gateway] GPU upstream unavailable ({fallback_reason}); "

@@ -347,6 +347,8 @@ class HybridRouterEngine:
                 detail = exc.read().decode("utf-8", errors="replace")[:300]
             except Exception:
                 detail = str(exc.reason)
+            finally:
+                exc.close()
             raise RuntimeError(f"remote worker HTTP {exc.code}: {detail}") from exc
         except (urllib.error.URLError, TimeoutError, socket.timeout, OSError) as exc:
             raise RuntimeError(f"remote worker connection error: {exc}") from exc
@@ -684,8 +686,13 @@ class HybridRouterEngine:
                     parsed = json.loads(raw)
                     if isinstance(parsed, Mapping):
                         count = max(count, int(parsed.get("cancelled", 0) or 0))
-            except Exception:
-                pass
+            except Exception as exc:
+                close_exc = getattr(exc, "close", None)
+                if callable(close_exc):
+                    try:
+                        close_exc()
+                    except Exception:
+                        pass
 
         fallback_cancel = getattr(self.cloud_fallback, "cancel_active_turns", None)
         if callable(fallback_cancel):

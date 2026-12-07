@@ -317,9 +317,12 @@ class TestRound5TimeoutAndReasoningEffortValidation(unittest.TestCase):
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_exec:
                     opener.open(req_exec, timeout=5)
-                self.assertEqual(ctx_exec.exception.code, 400)
-                err_exec = json.loads(ctx_exec.exception.read().decode("utf-8"))
-                self.assertFalse(err_exec["ok"])
+                try:
+                    self.assertEqual(ctx_exec.exception.code, 400)
+                    err_exec = json.loads(ctx_exec.exception.read().decode("utf-8"))
+                    self.assertFalse(err_exec["ok"])
+                finally:
+                    ctx_exec.exception.close()
 
                 # 2) /node/turn (JSON mode) with invalid reasoning_effort -> HTTP 400 JSON (not 500)
                 req_turn_json = urllib.request.Request(
@@ -336,9 +339,12 @@ class TestRound5TimeoutAndReasoningEffortValidation(unittest.TestCase):
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_json:
                     opener.open(req_turn_json, timeout=5)
-                self.assertEqual(ctx_json.exception.code, 400)
-                err_json = json.loads(ctx_json.exception.read().decode("utf-8"))
-                self.assertFalse(err_json["ok"])
+                try:
+                    self.assertEqual(ctx_json.exception.code, 400)
+                    err_json = json.loads(ctx_json.exception.read().decode("utf-8"))
+                    self.assertFalse(err_json["ok"])
+                finally:
+                    ctx_json.exception.close()
 
                 # 3) /node/turn (SSE mode) with invalid reasoning_effort -> HTTP 400 JSON (not 500)
                 sse_headers = dict(headers)
@@ -358,9 +364,12 @@ class TestRound5TimeoutAndReasoningEffortValidation(unittest.TestCase):
                 )
                 with self.assertRaises(urllib.error.HTTPError) as ctx_sse:
                     opener.open(req_turn_sse, timeout=5)
-                self.assertEqual(ctx_sse.exception.code, 400)
-                err_sse = json.loads(ctx_sse.exception.read().decode("utf-8"))
-                self.assertFalse(err_sse["ok"])
+                try:
+                    self.assertEqual(ctx_sse.exception.code, 400)
+                    err_sse = json.loads(ctx_sse.exception.read().decode("utf-8"))
+                    self.assertFalse(err_sse["ok"])
+                finally:
+                    ctx_sse.exception.close()
 
                 # 4) /node/turn with valid reasoning_effort still succeeds with HTTP 200.
                 req_ok = urllib.request.Request(

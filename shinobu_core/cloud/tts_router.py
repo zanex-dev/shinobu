@@ -154,8 +154,11 @@ def _default_http_post(
             err_body = exc.read(512)
         except Exception:
             pass
-        resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
-        return (int(exc.code), resp_headers, err_body)
+        finally:
+            resp_headers = {k.lower(): v for k, v in exc.headers.items()} if exc.headers else {}
+            code = int(exc.code)
+            exc.close()
+        return (code, resp_headers, err_body)
 
 
 class TtsRouter:

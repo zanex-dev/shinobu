@@ -49,8 +49,11 @@ def _http_json(
             raw = resp.read().decode("utf-8", errors="replace")
             return int(resp.status), json.loads(raw) if raw.strip() else {}
     except urllib.error.HTTPError as exc:
-        raw = exc.read().decode("utf-8", errors="replace")
-        return int(exc.code), json.loads(raw) if raw.strip() else {}
+        try:
+            raw = exc.read().decode("utf-8", errors="replace")
+            return int(exc.code), json.loads(raw) if raw.strip() else {}
+        finally:
+            exc.close()
 
 
 class _FakeLocalEngine:
@@ -550,7 +553,10 @@ class TestNodeTurnAndHybridIntegration(unittest.TestCase):
                 )
                 with self.assertRaises(_urlerr.HTTPError) as ctx:
                     _urlreq.urlopen(req503, timeout=5.0)
-                self.assertEqual(ctx.exception.code, 503)
+                try:
+                    self.assertEqual(ctx.exception.code, 503)
+                finally:
+                    ctx.exception.close()
 
     def test_edge_node_server_stop_calls_local_engine_close(self) -> None:
         class _ClosableEngine(_FakeLocalEngine):

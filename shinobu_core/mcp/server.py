@@ -161,7 +161,10 @@ class LoopbackDaemonBackend:
             with self._opener.open(req, timeout=req_timeout) as resp:
                 raw = resp.read().decode("utf-8", errors="replace")
         except urllib_error.HTTPError as exc:
-            raw_err = exc.read().decode("utf-8", errors="replace")
+            try:
+                raw_err = exc.read().decode("utf-8", errors="replace")
+            finally:
+                exc.close()
             detail: Any = raw_err
             try:
                 detail = json.loads(raw_err)

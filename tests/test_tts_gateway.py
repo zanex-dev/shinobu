@@ -70,7 +70,10 @@ def _http_request(
         with urllib.request.urlopen(req, timeout=10) as resp:
             return resp.status, dict(resp.headers.items()), resp.read()
     except urllib.error.HTTPError as err:
-        return err.code, dict(err.headers.items()), err.read()
+        try:
+            return err.code, dict(err.headers.items()), err.read()
+        finally:
+            err.close()
 
 
 class TestTTSGatewayUnit(unittest.TestCase):

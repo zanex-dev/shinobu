@@ -1092,6 +1092,8 @@ def build_telegram_bridge(
                 err_body = exc.read().decode("utf-8", errors="replace").strip()
             except Exception:
                 err_body = ""
+            finally:
+                exc.close()
             if err_body:
                 try:
                     parsed = json.loads(err_body)
@@ -1171,7 +1173,8 @@ def build_telegram_bridge(
                 {"approved": bool(approved), "actor": str(actor or "telegram")},
                 timeout=15.0,
             )
-        except urllib.error.HTTPError:
+        except urllib.error.HTTPError as exc:
+            exc.close()
             return False
         if isinstance(data, dict):
             if "ok" in data:
@@ -1293,6 +1296,8 @@ def build_telegram_bridge(
                     err_msg = raw_body.strip()
             except Exception:
                 pass
+            finally:
+                exc.close()
             return {"ok": False, "error": err_msg, "mode": target_mode}
 
     def _on_reasoning(effort: str | None = None) -> dict[str, Any]:
@@ -1321,6 +1326,8 @@ def build_telegram_bridge(
                     err_msg = raw_body.strip()
             except Exception:
                 pass
+            finally:
+                exc.close()
             return {"ok": False, "error": err_msg, "reasoning_effort": target_effort}
 
     def _on_nodes() -> str:
@@ -1365,23 +1372,26 @@ def build_telegram_bridge(
             )
             return data if isinstance(data, dict) else {"ok": True, "result": str(data or "")}
         except urllib.error.HTTPError as exc:
-            if exc.code == 409:
-                return {
-                    "ok": True,
-                    "status": "idle",
-                    "message": "当前没有进行中的对话可归档",
-                }
-            err_msg = f"HTTP {exc.code}"
             try:
-                raw_body = exc.read().decode("utf-8", errors="replace")
-                parsed = json.loads(raw_body)
-                if isinstance(parsed, dict) and parsed.get("error"):
-                    err_msg = str(parsed["error"])
-                elif raw_body.strip():
-                    err_msg = raw_body.strip()
-            except Exception:
-                pass
-            return {"ok": False, "error": err_msg}
+                if exc.code == 409:
+                    return {
+                        "ok": True,
+                        "status": "idle",
+                        "message": "当前没有进行中的对话可归档",
+                    }
+                err_msg = f"HTTP {exc.code}"
+                try:
+                    raw_body = exc.read().decode("utf-8", errors="replace")
+                    parsed = json.loads(raw_body)
+                    if isinstance(parsed, dict) and parsed.get("error"):
+                        err_msg = str(parsed["error"])
+                    elif raw_body.strip():
+                        err_msg = raw_body.strip()
+                except Exception:
+                    pass
+                return {"ok": False, "error": err_msg}
+            finally:
+                exc.close()
 
     def _on_session() -> dict[str, Any]:
         try:
@@ -1404,6 +1414,8 @@ def build_telegram_bridge(
                     err_msg = raw_body.strip()
             except Exception:
                 pass
+            finally:
+                exc.close()
             return {"ok": False, "error": err_msg}
 
     def _on_new_session() -> dict[str, Any]:
@@ -1428,6 +1440,8 @@ def build_telegram_bridge(
                     err_msg = raw_body.strip()
             except Exception:
                 pass
+            finally:
+                exc.close()
             return {"ok": False, "error": err_msg}
 
     def _on_remind(
@@ -1475,6 +1489,8 @@ def build_telegram_bridge(
                     err_msg = raw_body.strip()
             except Exception:
                 pass
+            finally:
+                exc.close()
             return {"ok": False, "error": err_msg}
 
     typing_env = os.environ.get("SHINOBU_TELEGRAM_TYPING", "").strip().lower()

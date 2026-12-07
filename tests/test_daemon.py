@@ -123,8 +123,11 @@ def _http_json(
             raw = resp.read().decode("utf-8")
             return resp.status, json.loads(raw)
     except urllib_error.HTTPError as exc:
-        raw = exc.read().decode("utf-8")
-        return exc.code, json.loads(raw)
+        try:
+            raw = exc.read().decode("utf-8")
+            return exc.code, json.loads(raw)
+        finally:
+            exc.close()
 
 
 class TestPetStateMachineAndHeartbeat(unittest.TestCase):

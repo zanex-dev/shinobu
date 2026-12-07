@@ -311,6 +311,12 @@ class OpenAICompatEngine:
                 with urllib.request.urlopen(req, timeout=5.0) as resp:
                     payload = json.loads(resp.read().decode("utf-8", errors="replace"))
             except Exception as exc:
+                close_exc = getattr(exc, "close", None)
+                if callable(close_exc):
+                    try:
+                        close_exc()
+                    except Exception:
+                        pass
                 raise RuntimeError(
                     f"OpenAICompatEngine failed to fetch GCP metadata OAuth token: {exc}"
                 ) from exc
@@ -659,6 +665,8 @@ class OpenAICompatEngine:
                         detail = exc.read().decode("utf-8", errors="replace")[:500]
                     except Exception:
                         detail = str(exc.reason)
+                    finally:
+                        exc.close()
                     last_error = RuntimeError(
                         f"OpenAICompatEngine HTTP {exc.code} from {self.endpoint_url}: {detail}"
                     )
