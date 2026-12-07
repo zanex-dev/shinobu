@@ -579,8 +579,10 @@ class TestTelegramBridgeAckAndKeepalive(unittest.TestCase):
         self.assertEqual([m for m, _ in fast_calls], ["sendMessage"])
 
         # Slow turn: delayed ACK + in-place heartbeat + final reply.
+        heartbeat_seen = threading.Event()
+
         def slow_chat(text: str) -> str:
-            time.sleep(0.18)
+            heartbeat_seen.wait(timeout=2.0)
             return f"slow:{text}"
 
         slow_bridge, slow_calls = self._make_bridge(
@@ -589,6 +591,15 @@ class TestTelegramBridgeAckAndKeepalive(unittest.TestCase):
             ack_delay_sec=0.05,
             progress_heartbeat_sec=0.05,
         )
+        orig_slow_api = slow_bridge._call_json_api
+
+        def tracked_slow_api(method: str, payload: dict[str, Any], *, timeout: float = 15.0) -> dict[str, Any]:
+            res = orig_slow_api(method, payload, timeout=timeout)
+            if method == "editMessageText":
+                heartbeat_seen.set()
+            return res
+
+        slow_bridge._call_json_api = tracked_slow_api  # type: ignore[method-assign]
         res_slow = slow_bridge.handle_update(self._msg_update("deep analysis"))
         self.assertEqual(res_slow["reply"], "slow:deep analysis")
         self.assertTrue(res_slow.get("ack_sent"))

@@ -12,6 +12,7 @@ import json
 import os
 import queue
 import shutil
+import signal
 import subprocess
 import threading
 import time
@@ -1594,7 +1595,8 @@ class AgyCliEngine:
             creationflags = int(getattr(subprocess, "CREATE_NO_WINDOW", 0) or 0)
             if creationflags:
                 return {"creationflags": creationflags}
-        return {}
+            return {}
+        return {"start_new_session": True}
 
     @staticmethod
     def _start_stderr_drainer(
@@ -2010,6 +2012,21 @@ class AgyCliEngine:
                         check=False,
                         **self._popen_platform_kwargs(),
                     )
+                except Exception:
+                    pass
+            elif hasattr(os, "killpg") and hasattr(os, "getpgid"):
+                try:
+                    pgid = os.getpgid(proc.pid)
+                    if pgid > 0 and pgid != os.getpgrp():
+                        os.killpg(pgid, signal.SIGTERM)
+                        try:
+                            proc.wait(timeout=0.5)
+                        except Exception:
+                            if hasattr(signal, "SIGKILL"):
+                                try:
+                                    os.killpg(pgid, signal.SIGKILL)
+                                except Exception:
+                                    pass
                 except Exception:
                     pass
             if proc.poll() is None:
