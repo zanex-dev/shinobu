@@ -61,6 +61,10 @@ from shinobu_core.server.openai_compat_api import (
 )
 from shinobu_core.soul.loader import SOUL_DIR_NAME, SOUL_FILENAMES
 from shinobu_core.ui.avatar import AvatarResolver, render_builtin_svg
+from shinobu_core.ui.frontend_slot import (
+    guess_static_content_type, is_reserved_route, parse_single_byte_range,
+    select_frontend, static_file,
+)
 from shinobu_core.ui.web_console import render_console_html
 
 logger = logging.getLogger("shinobu_core.server.daemon")
@@ -453,9 +457,78 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
             return
         self._send_json(HTTPStatus.NOT_FOUND, {"error": "not_found"})
 
+    def _serve_external_static(self, *, head_only: bool = False) -> None:
+        # BaseHTTPRequestHandler collapses leading // in self.path; validate the raw target.
+        target = static_file(Path(self._ctx.frontend["directory"]), self.requestline.split()[1])
+        if target is None:
+            if head_only:
+                self.send_response(HTTPStatus.FORBIDDEN)
+                self.send_header("Content-Length", "0")
+                self.send_header("Connection", "close")
+                self.end_headers()
+            else:
+                self._send_json(HTTPStatus.FORBIDDEN, {"error": "unsafe_or_missing_static_file"})
+            return
+        file_size = target.stat().st_size
+        status = HTTPStatus.OK
+        start, end = 0, file_size - 1
+        content_range = None
+        try:
+            byte_range = parse_single_byte_range(self.headers.get("Range", ""), file_size)
+        except ValueError:
+            status = HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE
+            content_range = f"bytes */{file_size}"
+        else:
+            if byte_range is not None:
+                start, end = byte_range
+                status = HTTPStatus.PARTIAL_CONTENT
+                content_range = f"bytes {start}-{end}/{file_size}"
+        length = 0 if status == HTTPStatus.REQUESTED_RANGE_NOT_SATISFIABLE else end - start + 1
+        self.send_response(status)
+        self.send_header("Content-Type", guess_static_content_type(target))
+        self.send_header("Content-Length", str(length))
+        self.send_header("Accept-Ranges", "bytes")
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("Connection", "close")
+        if content_range is not None:
+            self.send_header("Content-Range", content_range)
+        self.end_headers()
+        if not head_only and length:
+            with target.open("rb") as resource:
+                resource.seek(start)
+                remaining = length
+                while remaining:
+                    chunk = resource.read(min(64 * 1024, remaining))
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+                    remaining -= len(chunk)
+            self.wfile.flush()
+
+    def do_HEAD(self) -> None:  # noqa: N802
+        path = urlparse(self.path).path.rstrip("/") or "/"
+        if self._ctx.frontend.get("mode") == "external" and not is_reserved_route(path):
+            self._serve_external_static(head_only=True)
+            return
+        if path in ("/", "/ui"):
+            self.send_response(HTTPStatus.OK)
+            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(render_console_html().encode("utf-8"))))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            return
+        self.send_response(HTTPStatus.METHOD_NOT_ALLOWED)
+        self.send_header("Content-Length", "0")
+        self.send_header("Connection", "close")
+        self.end_headers()
+
     def do_GET(self) -> None:  # noqa: N802
         parsed = urlparse(self.path)
         path = parsed.path.rstrip("/") or "/"
+        if self._ctx.frontend.get("mode") == "external" and not is_reserved_route(path):
+            self._serve_external_static(head_only=False)
+            return
         if path in ("/", "/ui"):
             html_bytes = render_console_html().encode("utf-8")
             self._send_bytes(
@@ -2097,6 +2170,9 @@ class _DaemonRequestHandler(BaseHTTPRequestHandler):
                 "api_key": self._ctx.token,
                 "events_url": f"{url}/events",
                 "bubble_url": f"{url}/api/bubble",
+                "avatar_url": f"{url}/api/avatar",
+                "tts_url": f"{url}/api/tts",
+                "frontend": dict(self._ctx.frontend),
                 "mcp_config_exists": manager.config_path.is_file(),
                 "mcp_config_path": str(manager.config_path),
                 "frontends": [
@@ -2561,6 +2637,11 @@ class DaemonServer:
         approval_gate: ApprovalGate | None = None,
         tts_router: TtsRouter | None = None,
         intel_sensor: Any = None,
+        frontend_dir: Path | str | None = None,
+        frontend_manifest_dir: Path | str | None = None,
+        frontend: dict[str, Any] | None = None,
+        handler_cls: type[_DaemonRequestHandler] | None = None,
+        daemon_threads: bool = True,
     ) -> None:
         if host != LOOPBACK_HOST:
             raise ValueError(
@@ -2587,6 +2668,11 @@ class DaemonServer:
         self._bound_port: int | None = None
         self._token: str = resolved_token
         self.home: Path = Path(home) if home is not None else Path(orchestrator.home)
+        self.frontend: dict[str, Any] = dict(frontend) if frontend is not None else select_frontend(
+            frontend_dir, home=self.home, manifest_dir=frontend_manifest_dir,
+        )
+        self._handler_cls = handler_cls if handler_cls is not None else _DaemonRequestHandler
+        self._daemon_threads = daemon_threads
         self.endpoint_path: Path = self.home / "runtime" / "endpoint.json"
         self.reasoning_effort_path: Path = self.home / "runtime" / "reasoning_effort.json"
         self.sse_keepalive_sec: float = max(0.05, float(sse_keepalive_sec))
@@ -2810,9 +2896,10 @@ class DaemonServer:
             self.broker.reset()
             httpd = _LoopbackThreadingHTTPServer(
                 (self.host, self._requested_port),
-                _DaemonRequestHandler,
+                self._handler_cls,
                 self,
             )
+            httpd.daemon_threads = self._daemon_threads
             self._httpd = httpd
             self._bound_port = int(httpd.server_address[1])
             self._running = True

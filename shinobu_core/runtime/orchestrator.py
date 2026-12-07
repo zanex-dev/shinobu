@@ -70,6 +70,173 @@ from shinobu_core.soul.prefix_freezer import (
 
 logger = logging.getLogger(__name__)
 
+_REDACTED_VALUE = "[REDACTED]"
+_SENSITIVE_ARG_EXACT: frozenset[str] = frozenset(
+    {
+        "auth",
+        "auth_token",
+        "authorization",
+        "bearer",
+        "bearer_token",
+        "access_token",
+        "refresh_token",
+        "id_token",
+        "session_token",
+        "csrf_token",
+        "bot_token",
+        "node_token",
+        "token",
+        "api_key",
+        "apikey",
+        "access_key",
+        "private_key",
+        "signing_key",
+        "master_key",
+        "session_key",
+        "secret",
+        "client_secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "cookie",
+        "set_cookie",
+        "credential",
+        "credentials",
+    }
+)
+_NON_SECRET_TOKEN_KEYS: frozenset[str] = frozenset(
+    {
+        "tokens",
+        "max_tokens",
+        "token_count",
+        "token_limit",
+        "token_budget",
+        "prompt_tokens",
+        "completion_tokens",
+        "input_tokens",
+        "output_tokens",
+        "saved_tokens",
+        "cached_tokens",
+    }
+)
+_SENSITIVE_ARG_SUFFIXES: tuple[str, ...] = (
+    "_token",
+    "_secret",
+    "_password",
+    "_passwd",
+    "_passphrase",
+    "_api_key",
+    "_apikey",
+    "_access_key",
+    "_private_key",
+    "_signing_key",
+    "_master_key",
+    "_session_key",
+    "_credential",
+    "_credentials",
+    "_cookie",
+    "_auth",
+)
+_SENSITIVE_ARG_SEGMENTS: frozenset[str] = frozenset(
+    {
+        "secret",
+        "password",
+        "passwd",
+        "passphrase",
+        "authorization",
+        "credential",
+        "credentials",
+        "cookie",
+        "apikey",
+    }
+)
+_INLINE_SECRET_PATTERNS: tuple[tuple[re.Pattern[str], str], ...] = (
+    (
+        re.compile(
+            r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----"
+        ),
+        _REDACTED_VALUE,
+    ),
+    (
+        re.compile(r"(?i)\b(Bearer\s+)[^\s\"',;\}]+"),
+        r"\1" + _REDACTED_VALUE,
+    ),
+    (
+        re.compile(
+            r'(?i)(["\']?(?:auth_token|access_token|refresh_token|api_key|apikey|'
+            r'client_secret|password|passwd|passphrase|secret|authorization)["\']?'
+            r'\s*[:=]\s*)(?:"[^"]*"|\'[^\']*\'|[^\s,;\}\]]+)'
+        ),
+        r"\1" + _REDACTED_VALUE,
+    ),
+)
+
+
+def _is_sensitive_arg_key(key: Any) -> bool:
+    norm = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", str(key))
+    norm = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", norm)
+    norm = re.sub(r"[^a-z0-9]+", "_", norm.lower()).strip("_")
+    if not norm or norm in _NON_SECRET_TOKEN_KEYS or norm.endswith("_tokens"):
+        return False
+    if norm in _SENSITIVE_ARG_EXACT or norm.endswith(_SENSITIVE_ARG_SUFFIXES):
+        return True
+    return any(seg in _SENSITIVE_ARG_SEGMENTS for seg in norm.split("_"))
+
+
+def _redact_tool_arguments(value: Any) -> Any:
+    """Return a deep-copied argument structure with known credential fields redacted."""
+    if isinstance(value, dict):
+        redacted: dict[Any, Any] = {}
+        for k, v in value.items():
+            if _is_sensitive_arg_key(k):
+                redacted[k] = v if (v is None or v == "") else _REDACTED_VALUE
+            else:
+                redacted[k] = _redact_tool_arguments(v)
+        return redacted
+    if isinstance(value, (list, tuple)):
+        return [_redact_tool_arguments(item) for item in value]
+    if isinstance(value, str):
+        cleaned = value
+        for pattern, replacement in _INLINE_SECRET_PATTERNS:
+            cleaned = pattern.sub(replacement, cleaned)
+        return cleaned
+    return value
+
+
+def _assemble_initial_user_text(
+    user_text: str,
+    recall_block: str,
+    plugin_blocks: Sequence[str],
+    max_trailing_bytes: int | None,
+) -> str:
+    """Assemble initial turn user text with optional UTF-8 byte cap for trailing blocks.
+
+    Original `user_text` and frozen L0 `system_prefix` are always preserved verbatim.
+    When `max_trailing_bytes` is set, trailing blocks (including separators and host
+    auto-recall) are admitted whole in priority order and dropped whole if over budget.
+    """
+    if max_trailing_bytes is None:
+        return "\n\n".join([user_text + recall_block, *plugin_blocks])
+    budget = max(0, int(max_trailing_bytes))
+    if budget == 0:
+        return user_text
+    used = 0
+    head = user_text
+    if recall_block:
+        rb_bytes = len(recall_block.encode("utf-8"))
+        if used + rb_bytes <= budget:
+            head = user_text + recall_block
+            used += rb_bytes
+    kept: list[str] = [head]
+    for piece in plugin_blocks:
+        if not piece:
+            continue
+        chunk_bytes = len(("\n\n" + piece).encode("utf-8"))
+        if used + chunk_bytes <= budget:
+            kept.append(piece)
+            used += chunk_bytes
+    return "\n\n".join(kept)
+
 
 def _parse_utc_timestamp(value: Any) -> datetime | None:
     if not isinstance(value, str) or not value.strip():
@@ -425,6 +592,8 @@ class Orchestrator:
         inactivity_archive_sec: float = 0.0,
         on_episode_reset: Callable[[dict[str, Any]], Any] | None = None,
         clock: Callable[[], float] | None = None,
+        trailing_max_bytes: int | None = None,
+        before_turn_consume: bool | None = None,
     ) -> None:
         self.home: Path = Path(home) if home is not None else default_home()
         self.store: MemoryStore = store
@@ -435,6 +604,12 @@ class Orchestrator:
         self.max_tool_rounds: int = max(1, int(max_tool_rounds))
         self.auto_recall_limit: int = max(0, int(auto_recall_limit))
         self.auto_recall_max_chars: int = max(0, int(auto_recall_max_chars))
+        self.trailing_max_bytes: int | None = (
+            None if trailing_max_bytes is None else max(0, int(trailing_max_bytes))
+        )
+        self.before_turn_consume: bool | None = (
+            None if before_turn_consume is None else bool(before_turn_consume)
+        )
         self.classifier: Any | None = classifier
         self.inactivity_archive_sec: float = max(0.0, float(inactivity_archive_sec))
         self._on_episode_reset: Callable[[dict[str, Any]], Any] | None = on_episode_reset
@@ -805,14 +980,19 @@ class Orchestrator:
             {"role": "user", "content": user_text},
         ]
         base_len = len(base_msgs)
-        results = bus.emit(
-            "before_turn",
-            {
-                "episode_id": ep_id,
-                "user_message": user_text,
-                "messages": list(base_msgs),
-            },
+        payload: dict[str, Any] = {
+            "episode_id": ep_id,
+            "user_message": user_text,
+            "messages": list(base_msgs),
+        }
+        effective_consume = (
+            self.before_turn_consume
+            if self.before_turn_consume is not None
+            else (False if self.trailing_max_bytes is not None else None)
         )
+        if effective_consume is not None:
+            payload["consume"] = effective_consume
+        results = bus.emit("before_turn", payload)
         if not results:
             return []
 
@@ -1013,8 +1193,12 @@ class Orchestrator:
             recall_block = "" if "recall_memory" in self._collect_superseded_builtin_tools() else _build_auto_recall_block(
                 self.store, text, active_episode_id=ep_id,
                 limit=self.auto_recall_limit, max_chars=self.auto_recall_max_chars)
-            initial_user_text = "\n\n".join([text + recall_block, *self._collect_before_turn_blocks(
-                ep_id, text, frozen_prefix_text, working_history)])
+            plugin_blocks = self._collect_before_turn_blocks(
+                ep_id, text, frozen_prefix_text, working_history
+            )
+            initial_user_text = _assemble_initial_user_text(
+                text, recall_block, plugin_blocks, self.trailing_max_bytes
+            )
             tools = self._collect_tools(ep_id, mood_queue)
             tool_map: dict[str, ToolSpec] = {t.name: t for t in tools}
             if combined_cancel.is_set():
@@ -1115,6 +1299,7 @@ class Orchestrator:
                     else:
                         parsed_args = {}
 
+                    recorded_args = _redact_tool_arguments(parsed_args)
                     spec = tool_map.get(tool_name)
                     ok = True
                     error_msg: str | None = None
@@ -1141,7 +1326,7 @@ class Orchestrator:
                         {
                             "tool_call_id": call_id,
                             "name": tool_name,
-                            "arguments": parsed_args,
+                            "arguments": recorded_args,
                             "result": tool_output,
                         },
                         ensure_ascii=False,
@@ -1161,7 +1346,7 @@ class Orchestrator:
                         {
                             "id": call_id,
                             "name": tool_name,
-                            "arguments": parsed_args,
+                            "arguments": recorded_args,
                             "result": tool_output,
                             "ok": ok,
                             "error": error_msg,

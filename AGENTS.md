@@ -37,10 +37,12 @@
 | `shinobu_core/mcp/` | Model Context Protocol 出站桥接器与 `client.py` 纯标准库入站 stdio 客户端桥（读取 `mcp_servers.json`、JSON-RPC 2.0 握手、适配 `ToolSpec` 与子进程隔离清理） | 仅负责协议适配与工具路由，不越权管理宿主沙箱 |
 | `shinobu_core/server/` | 本地 CLI 入口（`cli.py`）与常驻 HTTP/SSE 守护服务（`daemon.py`，含忙时派生与 `POST /api/chat/cancel`） | 薄接口转发层，核心状态统一委托 `runtime/` 与 `cloud/` |
 | `shinobu_core/cloud/` | 云边协同核心、`edge_node`（含 `/node/cancel`）、Telegram 并发工作池与 `/stop` 截断、TTS 路由（`tts_router.py` 多级降级与 GCP TTS IAM/API Key 鉴权）与本地双模网关（`tts_gateway.py` 上游隧道/`edge-tts` 热切）及终端沙箱 | 终端沙箱仅管控边缘/云端命令执行，不侵入引擎内生工具 |
-| `shinobu_core/ui/` | 桌面交互外壳、形象资源安装器与内嵌 Web 控制台（`web_console.py`） | 纯展示与交互控制层，通过标准 HTTP/CLI 接口通信 |
+| `shinobu_core/ui/` | 桌面交互外壳、形象安装器、内嵌控制台（`web_console.py`）与原生外置前端插槽（`frontend_slot.py`：选源、安全路径、MIME、单区间 Range） | 前端仅管交互与舞台，通过 HTTP/SSE 通信；后端独占 L0 与记忆，`/ui` 永久内置兜底 |
 | `shinobu_core/intel/` | 开发情报采集、水位持久化与每日简报传感器 | 标准库实现；每日采集默认关闭，由 `SHINOBU_INTEL_ENABLED=1` 开启，`SHINOBU_INTEL_HOUR` 默认 9 点 |
 
 情报接入路标：`daemon.py` 的 `GET /api/intel`、`POST /api/intel/digest`；`telegram_bridge.py` 的 `_handle_intel_command` 支持 `/intel`、`/agy`、`/news`；`cli.py` 的 `_cmd_intel` 支持 `shinobu intel [--full] [--no-mark] [--json]`。定向验证：`python -m unittest discover -s tests -p "test_intel_digest.py" -v`。
+
+前端接入路标：先读 `FRONTEND_PROTOCOL_ZH.md`（英文 `FRONTEND_PROTOCOL.md`），普通用户见 `FRONTEND_GUIDE_ZH.md`。`ui/frontend_slot.py` 的 `select_frontend()`、`static_file()`、`guess_static_content_type()`、`parse_single_byte_range()` 供宿主直接复用；`daemon.py` 的 `_serve_external_static()`、`do_HEAD()` 与 `DaemonServer` 扩展参数负责 HTTP 接线；`cli.py` 的 `build_daemon()`、`_cmd_serve()`、`_cmd_ui()` 透传 `--frontend-dir`。`GET /api/compat` 保留既有字段并增加 `avatar_url`、`tts_url`、`frontend`。定向验证：`test_frontend_slot.py`，另跑 daemon、控制台兼容与白帽门禁。
 
 主动事件接入路标：`edge_node.py` 的 `EdgeNodeClient.poll_sensors_once()` 转发传感器气泡至 `POST /api/bubble`；`daemon.py` 校验来源及 `schedule_id`、`label`、`respect_quiet` 后发布事件；`telegram_bridge.py` 的 `push_proactive_event()` 负责会话切换后的推送、事件去重与按来源和标签冷却。定向验证：`test_cloud_edge_node.py`、`test_cloud_telegram.py`；插件关闭时仍须通过 `test_kernel.py`。
 
@@ -88,6 +90,7 @@
 | `cloud/` TTS 路由与网关 | `test_cloud_tts_router.py`、`test_tts_gateway.py`、`test_round5_registry_tts.py` | TTS 策略路由（含 GCP 鉴权）、网关热切容错、URL scheme 防护与配置原子保存 |
 | `intel/` 情报采集与简报 | `test_intel_digest.py` | 每日开发情报采集、水位持久化与 CLI/Daemon/Telegram 分发 |
 | `ui/` 外壳、形象与控制台 | `test_ui_shell.py`、`test_avatar_installer.py`、`test_web_console_compat.py`、`test_round5_ui_sse.py` | UI 外壳交互、形象包安装校验、SSE EOF flush 与 `web_console.py` 模板兼容性 |
+| `ui/frontend_slot.py` 与 daemon/CLI 插槽接线 | `test_frontend_slot.py`、`test_daemon.py`、`test_cli_and_gate.py` | 四级选源与回退、穿越/解析逃逸拒绝、保留路由、MIME、HEAD、Range 206/416、compat 增量字段与下游 handler/thread 扩展 |
 
 ---
 

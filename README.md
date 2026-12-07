@@ -17,10 +17,12 @@
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="AGENTS.md">Architecture & Agent Map</a> · <a href="deploy/gcp_setup.md">GCP 7×24 Cloud Guide (ZH)</a> · <a href="CHANGELOG.md">Changelog</a>
+  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol</a> · <a href="FRONTEND_GUIDE.md">Change Your Frontend</a> · <a href="FRONTEND_PROTOCOL.md">Frontend Protocol for AI & Developers</a> · <a href="AGENTS.md">Architecture & Agent Map</a> · <a href="deploy/gcp_setup.md">GCP 7×24 Cloud Guide (ZH)</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
 ---
+
+Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. Change the complete shell, theme, wallpaper, or Live2D/VRM stage while keeping the backend soul and memory. Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md). `/ui` always opens the built-in rescue console. The frontend protocol documents and manifest template are **CC0-1.0 OR MIT**; runtime source remains **PolyForm-Noncommercial-1.0.0**.
 
 ## 🔒 Zero-Trust Security Self-Verification (Audit in 3 Seconds)
 
@@ -188,6 +190,8 @@ When you are ready for an always-on companion reachable from your phone and capa
 | `shinobu sleep` | Consolidation | Distill, consolidate, and cleanly close the active conversation episode. |
 | `shinobu serve` | Local / Cloud | Start the `127.0.0.1` loopback HTTP/SSE/MCP daemon (supports `--engine hybrid`, etc.). |
 | `shinobu ui` | Local | Open the zero-dependency Web Memory Console hosted by the running daemon. |
+| `shinobu serve --frontend-dir <directory>` | Local / Cloud | Serve an external frontend; priority: argument > `SHINOBU_FRONTEND_DIR` > `<home>/frontend/manifest.json` > built-in. |
+| `shinobu ui --start --frontend-dir <directory>` | Local | Start with an external shell if no daemon runs; an existing daemon is reused. `/ui` remains built-in. |
 | `shinobu pet` | Local (Optional) | Launch the transparent floating desktop pet & chat drawer (requires `.[desktop]`). |
 | `shinobu avatar` | Local (Optional) | Validate and import a custom multi-expression PNG/WebP avatar pack (`--source`, `--name`, `--force`). |
 | `shinobu tts-gateway` | Voice (Optional) | Start the local OpenAI-compatible `/v1/audio/speech` TTS gateway (Colab GPU upstream + `.[tts-edge]` fallback). |

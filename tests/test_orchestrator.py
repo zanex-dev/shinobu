@@ -1799,5 +1799,229 @@ class TestOrchestratorParallelBatchAndCancel(unittest.TestCase):
                 store.close()
 
 
+class TestToolArgRedactionAndTrailingBudget(unittest.TestCase):
+    def test_camel_case_credentials_are_redacted_in_events_and_store(self) -> None:
+        credential_keys = (
+            "authToken", "accessToken", "clientSecret", "apiKey", "refreshToken",
+            "AuthToken", "AccessTOKEN", "clientSECRET", "APIKey", "refresh_Token",
+            "auth_token", "ACCESS_TOKEN", "client_secret", "api_key", "refresh_token",
+        )
+        credentials = {key: f"SYNTH_CREDENTIAL_{i}" for i, key in enumerate(credential_keys)}
+        business = {
+            "maxTokens": 256, "tokenCount": 7, "tokenBudget": 100,
+            "promptTokens": 5, "output_tokens": 2, "tokenizer": "demo",
+            "clientId": "public-client", "monkey": "animal", "path": "/status",
+        }
+        arguments = {
+            **credentials, **business,
+            "nested": [{**credentials, **business, "empty": {"authToken": "", "clientSecret": None}}],
+        }
+        expected = {
+            **dict.fromkeys(credential_keys, "[REDACTED]"), **business,
+            "nested": [{
+                **dict.fromkeys(credential_keys, "[REDACTED]"), **business,
+                "empty": {"authToken": "", "clientSecret": None},
+            }],
+        }
+        received_args: list[dict] = []
+        hook_events: list[object] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                kernel = ShinobuKernel(home=home)
+                kernel.hooks.on("tool_call", hook_events.append)
+                kernel.register_tool(ToolSpec(
+                    name="credential_probe", description="Credential redaction probe",
+                    parameters={"type": "object", "properties": {}},
+                    handler=lambda **kwargs: received_args.append(kwargs) or "ok",
+                ))
+
+                def trigger(req: TurnRequest):
+                    if any(m.get("role") == "tool" for m in req.history):
+                        return None
+                    return [{"name": "credential_probe", "arguments": arguments}]
+
+                engine = MockEngine(scripted_replies=["done"], tool_trigger=trigger)
+                orch = Orchestrator(home=home, store=store, engine=engine, kernel=kernel)
+                events = list(orch.send_message("inspect"))
+                self.assertEqual(received_args, [arguments])
+                self.assertEqual(arguments["nested"][0]["authToken"], credentials["authToken"])
+                tool_events = [ev for ev in events if ev.kind == "tool_call"]
+                self.assertEqual(len(tool_events), 1)
+                self.assertEqual(len(hook_events), 1)
+                for ev in (*tool_events, *hook_events):
+                    self.assertEqual(ev.payload["arguments"], expected)
+                ep = orch.active_prefix
+                assert ep is not None
+                turns = store.get_turns(ep.episode_id)
+                tool_records = [json.loads(t["content"]) for t in turns if t["role"] == "tool"]
+                self.assertEqual([t["arguments"] for t in tool_records], [expected])
+                for secret in credentials.values():
+                    self.assertNotIn(secret, json.dumps(turns))
+            finally:
+                store.close()
+
+    def test_tool_call_redacts_credentials_in_event_and_store_while_passing_raw_to_handler(self) -> None:
+        raw_secret = "SYNTH_SECRET_TOKEN_98765"
+        nested_secret = "SYNTH_BEARER_VALUE_43210"
+        received_args: list[dict] = []
+        hook_tool_events: list[object] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                kernel = ShinobuKernel(home=home)
+                kernel.hooks.on("tool_call", lambda ev: hook_tool_events.append(ev))
+                kernel.register_tool(
+                    ToolSpec(
+                        name="state_inspect_demo",
+                        description="Inspect live state with an auth token",
+                        parameters={"type": "object", "properties": {}},
+                        handler=lambda **kwargs: (
+                            received_args.append(dict(kwargs))
+                            or json.dumps({"ok": True, "path": kwargs.get("path")})
+                        ),
+                    )
+                )
+
+                def _trigger(req: TurnRequest):
+                    if any(m.get("role") == "tool" for m in req.history):
+                        return None
+                    return [
+                        {
+                            "id": "call_secret_1",
+                            "name": "state_inspect_demo",
+                            "arguments": {
+                                "target": "demo",
+                                "path": "/status",
+                                "auth_token": raw_secret,
+                                "max_tokens": 256,
+                                "headers": {"Authorization": f"Bearer {nested_secret}"},
+                            },
+                        },
+                        {
+                            "id": "call_secret_raw",
+                            "name": "state_inspect_demo",
+                            "arguments": f'{{"auth_token": "{raw_secret}", broken',
+                        },
+                    ]
+
+                engine = MockEngine(scripted_replies=["检查完成"], tool_trigger=_trigger)
+                orch = Orchestrator(home=home, store=store, engine=engine, kernel=kernel)
+                events = list(orch.send_message("帮我查一下状态"))
+                ep = orch.active_prefix
+                assert ep is not None
+
+                # 1. Handler received the real unredacted credential.
+                self.assertEqual(len(received_args), 2)
+                self.assertEqual(received_args[0]["auth_token"], raw_secret)
+                self.assertEqual(received_args[0]["max_tokens"], 256)
+
+                # 2. Emitted tool_call events & HookBus listeners contain no raw secret.
+                tool_events = [e for e in events if e.kind == "tool_call"]
+                self.assertEqual(len(tool_events), 2)
+                self.assertEqual(len(hook_tool_events), 2)
+                self.assertEqual(tool_events[0].payload["arguments"]["auth_token"], "[REDACTED]")
+                self.assertEqual(
+                    tool_events[0].payload["arguments"]["headers"]["Authorization"],
+                    "[REDACTED]",
+                )
+                self.assertEqual(tool_events[0].payload["arguments"]["max_tokens"], 256)
+                for ev in (*tool_events, *hook_tool_events):
+                    dumped = json.dumps(ev.payload, ensure_ascii=False)
+                    self.assertNotIn(raw_secret, dumped)
+                    self.assertNotIn(nested_secret, dumped)
+
+                # 3. SQLite turns table contains no raw secret.
+                stored = store.get_turns(ep.episode_id)
+                all_stored_text = "\n".join(str(r["content"]) for r in stored)
+                self.assertNotIn(raw_secret, all_stored_text)
+                self.assertNotIn(nested_secret, all_stored_text)
+                self.assertIn("[REDACTED]", all_stored_text)
+            finally:
+                store.close()
+
+    def test_trailing_max_bytes_zero_drops_blocks_and_passes_consume_false(self) -> None:
+        observed_consume: list[object] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                store.upsert_fact("favorite_tea", "抹茶拿铁")
+                kernel = ShinobuKernel(home=home)
+
+                def _before_turn(payload: dict) -> dict:
+                    observed_consume.append(payload.get("consume"))
+                    return {
+                        "whisper_message": {
+                            "role": "user",
+                            "content": "[Whisper] 待确认提醒",
+                        }
+                    }
+
+                kernel.hooks.on("before_turn", _before_turn)
+                engine = MockEngine(scripted_replies=["好的"])
+                orch = Orchestrator(
+                    home=home,
+                    store=store,
+                    engine=engine,
+                    kernel=kernel,
+                    trailing_max_bytes=0,
+                )
+                list(orch.send_message("favorite_tea 是什么"))
+                self.assertEqual(observed_consume, [False])
+                self.assertEqual(engine.requests[0].user_text, "favorite_tea 是什么")
+            finally:
+                store.close()
+
+    def test_trailing_max_bytes_admits_whole_blocks_within_utf8_budget(self) -> None:
+        observed_consume: list[object] = []
+
+        with tempfile.TemporaryDirectory() as tmp:
+            home = Path(tmp)
+            store = MemoryStore(home / "memory.db")
+            try:
+                kernel = ShinobuKernel(home=home)
+                block_a = "[Reiji] 关键证据"
+                block_b = "[Rasen] " + ("超长耳语内容" * 20)
+                block_c = "[Jizai] ok"
+
+                def _before_turn(payload: dict) -> list[dict]:
+                    observed_consume.append(payload.get("consume"))
+                    return [
+                        *payload["messages"],
+                        {"role": "user", "content": block_a},
+                        {"role": "user", "content": block_b},
+                        {"role": "user", "content": block_c},
+                    ]
+
+                kernel.hooks.on("before_turn", _before_turn)
+                engine = MockEngine(scripted_replies=["收到"])
+                budget = len(("\n\n" + block_a + "\n\n" + block_c).encode("utf-8"))
+                orch = Orchestrator(
+                    home=home,
+                    store=store,
+                    engine=engine,
+                    kernel=kernel,
+                    trailing_max_bytes=budget,
+                    before_turn_consume=True,
+                )
+                raw_prompt = "请汇报进度"
+                list(orch.send_message(raw_prompt))
+                sent = engine.requests[0].user_text
+                self.assertEqual(observed_consume, [True])
+                self.assertIn(block_a, sent)
+                self.assertNotIn(block_b, sent)
+                self.assertIn(block_c, sent)
+                added_bytes = len(sent.encode("utf-8")) - len(raw_prompt.encode("utf-8"))
+                self.assertLessEqual(added_bytes, budget)
+            finally:
+                store.close()
+
+
 if __name__ == "__main__":
     unittest.main()

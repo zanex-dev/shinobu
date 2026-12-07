@@ -17,10 +17,12 @@
 </p>
 
 <p align="center">
-  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="deploy/gcp_setup.md">GCP 7×24 云端部署指南</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
+  <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="FRONTEND_GUIDE_ZH.md">前端换壳傻瓜指南</a> · <a href="FRONTEND_PROTOCOL_ZH.md">AI/开发者前端协议</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="deploy/gcp_setup.md">GCP 7×24 云端部署指南</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
 ---
+
+忍野忍是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档与 manifest 模板按 **CC0-1.0 OR MIT** 开放，运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
 
 ## 🔒 零信任安全自检（3 秒审完底座）
 
@@ -188,6 +190,8 @@ shinobu avatar --source ./my_avatars --name custom
 | `shinobu sleep` | 记忆蒸馏 | 对当前活跃剧集执行睡眠记忆提炼、合并归档并平滑收口。 |
 | `shinobu serve` | 本地 / 云端 | 启动 `127.0.0.1` 回环 HTTP/SSE/MCP 守护进程（支持 `--engine hybrid` 等）。 |
 | `shinobu ui` | 本地 | 打开由守护进程托管的零依赖内置 Web 记忆本页面。 |
+| `shinobu serve --frontend-dir <目录>` | 本地 / 云端 | 托管外置前端；优先级：参数 > `SHINOBU_FRONTEND_DIR` > `<home>/frontend/manifest.json` > 内置。 |
+| `shinobu ui --start --frontend-dir <目录>` | 本地 | 无运行中助手时以外置壳启动，已有助手则复用；`/ui` 恒定内置。 |
 | `shinobu pet` | 本地（可选） | 启动透明桌面悬浮桌宠与聊天抽屉（需先安装 `.[desktop]`）。 |
 | `shinobu avatar` | 本地（可选） | 校验并导入自定义多情绪 PNG/WebP 差分立绘包（`--source`、`--name`、`--force`）。 |
 | `shinobu tts-gateway` | 本地语音（可选） | 启动本地 OpenAI 兼容 `/v1/audio/speech` 语音网关，支持 Colab GPU 上游转发与 `.[tts-edge]` 免费回落。 |

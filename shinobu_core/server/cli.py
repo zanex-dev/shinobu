@@ -489,6 +489,7 @@ def build_daemon(
     worker_registry: WorkerRegistry | None = None,
     approval_gate: ApprovalGate | None = None,
     tts_router: TtsRouter | None = None,
+    frontend_dir: Path | str | None = None,
 ) -> tuple[DaemonServer, MemoryStore]:
     """Assemble `MemoryStore`, `Orchestrator`, `PetStateMachine`, `HeartbeatLoop`, and `DaemonServer`."""
     home = kernel.home
@@ -767,6 +768,7 @@ def build_daemon(
             approval_gate=gate,
             tts_router=tts,
             intel_sensor=intel_sensor,
+            frontend_dir=frontend_dir,
         )
         daemon_ref.append(daemon)
         if mcp_manager is not None:
@@ -969,6 +971,7 @@ def _cmd_serve(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         interval_sec=float(getattr(args, "interval", 30.0)),
         token=getattr(args, "token", None),
         cloud_sandbox_dir=getattr(args, "cloud_sandbox", None),
+        frontend_dir=getattr(args, "frontend_dir", None),
     )
 
     stop_event = threading.Event()
@@ -986,7 +989,7 @@ def _cmd_serve(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         info = daemon.start(start_heartbeat=True)
         print(
             f"Shinobu daemon listening on {info['url']} "
-            f"(pid={info['pid']}, endpoint={daemon.endpoint_path})"
+            f"(pid={info['pid']}, endpoint={daemon.endpoint_path}, frontend={daemon.frontend['mode']})"
         )
         sys.stdout.flush()
         while not stop_event.is_set() and daemon.is_running:
@@ -2025,6 +2028,8 @@ def _cmd_compat(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         "api_key": token,
         "events_url": f"{base_url}/events",
         "bubble_url": f"{base_url}/api/bubble",
+        "avatar_url": f"{base_url}/api/avatar",
+        "tts_url": f"{base_url}/api/tts",
         "mcp_config_exists": mcp_config_exists,
         "mcp_config_path": str(mcp_config_path),
     }
@@ -2039,6 +2044,8 @@ def _cmd_compat(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         print(f"  Bubble Push URL : {payload['bubble_url']}")
         mcp_state = "present" if mcp_config_exists else "not found"
         print(f"  MCP Config      : {mcp_config_path} ({mcp_state})")
+        print(f"  Avatar URL      : {payload['avatar_url']}")
+        print(f"  TTS URL         : {payload['tts_url']}")
     return 0
 
 
@@ -2436,6 +2443,7 @@ def _cmd_ui(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
         host=LOOPBACK_HOST,
         port=int(getattr(args, "port", DEFAULT_SERVE_PORT)),
         interval_sec=float(getattr(args, "interval", 30.0)),
+        frontend_dir=getattr(args, "frontend_dir", None),
     )
 
     stop_event = threading.Event()
@@ -2465,6 +2473,7 @@ def _cmd_ui(args: argparse.Namespace, kernel: ShinobuKernel) -> int:
                         "reused": False,
                         "started": True,
                         "opened": opened,
+                        "frontend": daemon.frontend,
                     },
                     ensure_ascii=False,
                 )
@@ -2994,6 +3003,10 @@ def build_parser(kernel: ShinobuKernel | None = None) -> argparse.ArgumentParser
         help="Enable 7x24 CloudSandboxTerminal restricted to this workspace directory (default: $SHINOBU_SANDBOX_DIR).",
     )
     p_serve.set_defaults(func=_cmd_serve)
+    p_serve.add_argument(
+        "--frontend-dir", default=None,
+        help="Frontend directory: --frontend-dir > $SHINOBU_FRONTEND_DIR > <home>/frontend/manifest.json > built-in console.",
+    )
 
     # ui
     p_ui = subparsers.add_parser(
@@ -3043,6 +3056,10 @@ def build_parser(kernel: ShinobuKernel | None = None) -> argparse.ArgumentParser
         help="Bearer token for --remote-url (default: $SHINOBU_CLOUD_TOKEN or $SHINOBU_TOKEN).",
     )
     p_ui.set_defaults(func=_cmd_ui)
+    p_ui.add_argument(
+        "--frontend-dir", default=None,
+        help="Frontend directory on startup: --frontend-dir > $SHINOBU_FRONTEND_DIR > <home>/frontend/manifest.json > built-in console.",
+    )
 
     # pet
     p_pet = subparsers.add_parser(
