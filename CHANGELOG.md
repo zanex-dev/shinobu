@@ -8,6 +8,32 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.5.0] - 2026-12-07 — Python 3.15+ Baseline, Real Async Cancel, Transactional Consolidation & Full-Stack Hardening
+
+Upgrades **`shinobu-core`** (`shinobu-public`) to a modern **Python `>= 3.15` zero-dependency (`dependencies = []`)** baseline (including Dockerfile and runtime syntax gate), delivers real async turn cancellation, transactional idempotent sleep consolidation, and public ephemeral/cancel classifier contracts, and closes all concurrency, MCP pipe, HTTP/SSE, and `ResourceWarning` edges (**`520/520` dual-mode tests passing with `-W error::ResourceWarning`**).
+
+### Baseline, Container & Syntax Gate
+- **Python 3.15+ Native Baseline (`pyproject.toml`, `Dockerfile`, `.github/workflows/ci.yml`, `tests/test_cli_and_gate.py`)**:
+  - Upgraded runtime, container image, CI workflow, and syntax compatibility gate (`test_gate_python315_runtime_syntax_compat`) to Python `3.15+` while keeping core zero-dependency (`dependencies = []`).
+
+### Engines, Classifier & MCP Resilience
+- **Real Async Cancellation & Bounded I/O (`shinobu_core/engines/agy_engines.py`, `engines/openai_compat.py`)**:
+  - Implemented true asynchronous cancellation for `AgySdkEngine`, bounded `local_path` attachment reads, strict SSE EOF truncation handling, and deterministic `HTTPError` stream closure (zero `ResourceWarning`).
+- **Adaptive Classifier Public Contract (`shinobu_core/runtime/classifier.py`)**:
+  - Refactored `ModelComplexityClassifier` onto the public `EngineAdapter` ephemeral/cancel contract with a single-slot concurrency cap and strict API wall-clock deadlines.
+- **Deadlock-Free Stdio MCP Client (`shinobu_core/mcp/client.py`)**:
+  - Eliminated write-pipe deadlocks on close/timeout, isolated reader thread generations across reconnects, and enforced bounded frame/header reads.
+
+### Memory, Runtime, Cloud & Intel Hardening
+- **Transactional Idempotent Consolidation (`shinobu_core/memory/consolidator.py`, `memory/store.py`)**:
+  - Made sleep consolidation transactional and idempotent with strict date validation, crash recovery, concurrent compaction snapshot guards, stale-turn refresh, and unified reminder text keys.
+- **Episode Lifecycle & Deadlock-Free Daemon (`shinobu_core/runtime/orchestrator.py`, `server/daemon.py`)**:
+  - Synchronized episode lifecycle transitions, made idle transitions deadlock-free, prevented delayed `episode_new` idle clobbering, cancelled stale idle broadcasts, and hardened HTTP request input/drain bounds.
+- **Cloud Security, TTS Auth & Contiguous Intel Watermarks (`shinobu_core/cloud/*`, `intel/*`)**:
+  - Hardened `L0` executable identity resolution, required `admin_token` on non-loopback `tts_gateway` bindings, wired GCP TTS IAM/API-Key auth in CLI/router, and bounded/contiguously paginated forum watermarks without first-post tail bypass.
+
+---
+
 ## [1.4.0] - 2026-11-29 — Owner-Direct Telegram Media Support, `/media` Toggle & Multimodal Cloud-Edge Pipeline
 
 Introduces controlled multimodal attachment support end-to-end across the Telegram bridge, loopback HTTP/SSE daemon, cloud OpenAI-compatible engine, and hybrid cloud-to-edge node pipeline while strictly preserving Telegram's group, allowlist, and forward-injection isolation boundaries.

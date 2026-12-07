@@ -8,6 +8,32 @@
 
 ---
 
+## [1.5.0] - 2026-12-07 — Python 3.15+ 基线升级、真实异步取消、事务幂等睡眠整理与全栈加固
+
+将 **`shinobu-core`（`shinobu-public`）** 升级至现代 **Python `>= 3.15` 零第三方依赖（`dependencies = []`）** 基线（同步升级 `Dockerfile` 与语法门禁），交付 `AgySdkEngine` 真实异步取消、事务幂等睡眠记忆整理与分类器公共支线契约重构，并彻底清零 MCP 管道死锁、并发状态竞态与 `ResourceWarning`（裸核与全插件双模 **`520/520` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
+
+### 运行基线、容器与语法门禁
+- **Python 3.15+ 原生基线（`pyproject.toml`, `Dockerfile`, `.github/workflows/ci.yml`, `tests/test_cli_and_gate.py`）**：
+  - 将运行时、容器镜像、CI 工作流与语法兼容门禁（`test_gate_python315_runtime_syntax_compat`）统一对齐至 Python `3.15+`，严守核心零第三方依赖（`dependencies = []`）。
+
+### 推理引擎、复杂度分类器与 MCP 韧性
+- **真实异步取消与有界流式处理（`shinobu_core/engines/agy_engines.py`, `engines/openai_compat.py`）**：
+  - 为 `AgySdkEngine` 实现真正的异步取消机制，对 `local_path` 附件读取实施体积上限约束，严格校验 SSE EOF 截断，并确保所有捕获的 `HTTPError` 响应流确定性关闭（清零 `ResourceWarning`）。
+- **复杂度分类器公共契约重构（`shinobu_core/runtime/classifier.py`）**：
+  - 全面改用 `EngineAdapter` 公开的 `ephemeral` / `cancel` 契约，引入单槽并发上限与严格的 API 挂钟超时截止控制。
+- **零死锁 Stdio MCP 入站客户端（`shinobu_core/mcp/client.py`）**：
+  - 消除关闭与超时时的写管道死锁，隔离重连后的 reader 线程代次，并对消息帧与帧头读取实施有界上限保护。
+
+### 记忆整理、守护并发、云边安全与情报采集加固
+- **事务幂等睡眠整理与崩溃恢复（`shinobu_core/memory/consolidator.py`, `memory/store.py`）**：
+  - 重构记忆睡眠整理为事务幂等落盘，补齐严格日期校验、崩溃恢复、并发压缩快照防冲突保护、过期轮次刷新并统一提醒文本字段键名。
+- **会话周期同步与无死锁空闲切换（`shinobu_core/runtime/orchestrator.py`, `server/daemon.py`）**：
+  - 同步会话（episode）生命周期状态，消除空闲态转换死锁，修复延迟 `episode_new` 误覆盖空闲态与陈旧广播问题，并加固守护进程 HTTP 输入与排空上限。
+- **云边安全、TTS 鉴权与连续情报水位（`shinobu_core/cloud/*`, `intel/*`）**：
+  - 加固 `L0` 可执行文件身份解析，非回环 `tts_gateway` 强制要求 `admin_token`，贯通 GCP TTS 鉴权配置，并修复论坛情报水位有界连续分页与首帖尾部绕过边界。
+
+---
+
 ## [1.4.0] - 2026-11-29 — 主人直发 Telegram 媒体受控放行、`/media` 热开关与云边多模态链路
 
 在严守核心零第三方依赖（`dependencies = []`）与 Telegram 禁入群、单人白名单、禁转发注入隔离边界的前提下，全链路打通 Telegram 桥接、回环守护进程、云端多模态引擎与云边混动节点之间的附件处理能力。
