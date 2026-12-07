@@ -4,7 +4,7 @@
 
 **License boundary:** this document, `FRONTEND_PROTOCOL_ZH.md`, and the frontend `manifest.json` template below are offered under **CC0-1.0 OR MIT**, at the implementer's choice. Anyone may implement the protocol in open-source or commercial frontends and community shells. This grant covers the protocol documents and template; `shinobu_core` runtime source remains licensed under **PolyForm-Noncommercial-1.0.0**. It does not relicense runtime code or third-party models, art, fonts, or audio.
 
-Source baseline: `shinobu-core` 1.5.0, Python >=3.15, `dependencies = []`. Contracts below are checked against `server/daemon.py`, `server/cli.py`, `ui/frontend_slot.py`, `ui/avatar.py`, `cloud/tts_router.py`, `protocol/events.py`, and `runtime/state_machine.py`. Paths under those names are relative to `shinobu_core/`. JSON examples use illustrative IDs and timestamps; they are not additional defaults.
+Source baseline: `shinobu-core` 1.6.0, Python >=3.15, `dependencies = []`. Contracts below are checked against `server/daemon.py`, `server/cli.py`, `ui/frontend_slot.py`, `ui/avatar.py`, `cloud/tts_router.py`, `protocol/events.py`, and `runtime/state_machine.py`. Paths under those names are relative to `shinobu_core/`. JSON examples use illustrative IDs and timestamps; they are not additional defaults.
 
 ## 1. One assistant Harness, replaceable stages
 

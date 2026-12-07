@@ -4,7 +4,7 @@
   <a href="PROTOCOL.md"><strong>English</strong></a> · <a href="PROTOCOL_ZH.md"><strong>简体中文</strong></a> · <a href="README.md">README</a> · <a href="FRONTEND_PROTOCOL.md">Frontend Harness Protocol</a> · <a href="FRONTEND_GUIDE.md">Frontend Guide</a> · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
-> **Contract Baseline**: `shinobu-core` **`v1.5.0`** · Python **`>= 3.15`** · Core Dependencies: **`[]` (pure standard library)** · License: **`PolyForm-Noncommercial-1.0.0`** · CLI Entry Point: **`shinobu`**
+> **Contract Baseline**: `shinobu-core` **`v1.6.0`** · Python **`>= 3.15`** · Core Dependencies: **`[]` (pure standard library)** · License: **`PolyForm-Noncommercial-1.0.0`** · CLI Entry Point: **`shinobu`**
 
 This specification defines the runtime boundaries, wire/Python contracts, fault-isolation semantics, known V1 limitations, and V2 extension slots of `shinobu-core`. It is intended for plugin authors, engine integrators, MCP bridge builders, and downstream frontends.
 
@@ -16,7 +16,7 @@ This specification defines the runtime boundaries, wire/Python contracts, fault-
 
 | Dimension | Specification (`pyproject.toml`) |
 |---|---|
-| Distribution / Package | `shinobu-core` (`shinobu_core`), version `1.5.0` |
+| Distribution / Package | `shinobu-core` (`shinobu_core`), version `1.6.0` |
 | Python Runtime | `requires-python = ">=3.15"` |
 | Core Dependencies | `dependencies = []` (100% Python standard library) |
 | Optional Extras | `.[agy-sdk]` (`google-antigravity`), `.[desktop]` (`PySide6>=6.6`), `.[tts-edge]` (`edge-tts>=6.1`) |
@@ -63,7 +63,7 @@ This specification defines the runtime boundaries, wire/Python contracts, fault-
 
 ### 2.2 Known Long-Tail Issues & Unfixed Backlog
 
-The following limitations are verified against `v1.5.0` source code and documented transparently for integrators:
+The following limitations are verified against `v1.6.0` source code and documented transparently for integrators:
 
 | ID / Symptom | Verified Root Cause | Current Workaround | Planned Target |
 |---|---|---|---|

@@ -27,7 +27,7 @@ from shinobu_core.protocol.events import (
     EventKind,
 )
 
-__version__ = "1.5.0"
+__version__ = "1.6.0"
 
 __all__ = [
     "__version__",

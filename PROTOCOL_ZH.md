@@ -4,7 +4,7 @@
   <a href="PROTOCOL.md"><strong>English</strong></a> · <a href="PROTOCOL_ZH.md"><strong>简体中文</strong></a> · <a href="README_ZH.md">README</a> · <a href="FRONTEND_PROTOCOL_ZH.md">前端 Harness 协议</a> · <a href="FRONTEND_GUIDE_ZH.md">换壳傻瓜指南</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
-> **契约基线**：`shinobu-core` **`v1.5.0`** · Python **`>= 3.15`** · 核心依赖：**`[]`（纯标准库）** · 许可证：**`PolyForm-Noncommercial-1.0.0`** · CLI 入口：**`shinobu`**
+> **契约基线**：`shinobu-core` **`v1.6.0`** · Python **`>= 3.15`** · 核心依赖：**`[]`（纯标准库）** · 许可证：**`PolyForm-Noncommercial-1.0.0`** · CLI 入口：**`shinobu`**
 
 本文档定义 `shinobu-core` 微内核的运行时职责边界、Python/线缆协议契约、故障隔离语义、V1 已知长尾限制以及 V2 扩展预留槽位，面向插件开发者、引擎适配方、MCP 桥接开发者与下游前端集成方。
 
@@ -16,7 +16,7 @@
 
 | 维度 | 规范定义（`pyproject.toml`） |
 |---|---|
-| 分发包 / 导入包 | `shinobu-core`（`shinobu_core`），版本 `1.5.0` |
+| 分发包 / 导入包 | `shinobu-core`（`shinobu_core`），版本 `1.6.0` |
 | Python 运行时 | `requires-python = ">=3.15"` |
 | 核心依赖 | `dependencies = []`（100% Python 标准库） |
 | 可选 Extras | `.[agy-sdk]`（`google-antigravity`）、`.[desktop]`（`PySide6>=6.6`）、`.[tts-edge]`（`edge-tts>=6.1`） |
@@ -63,7 +63,7 @@
 
 ### 2.2 已知长尾与暂未修复清单
 
-以下限制均基于 `v1.5.0` 源码逐项实证核验，如实向集成方披露：
+以下限制均基于 `v1.6.0` 源码逐项实证核验，如实向集成方披露：
 
 | 现象（ID） | 核实根因 | 当前规避方式 | 计划归属 |
 |---|---|---|---|

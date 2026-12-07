@@ -8,6 +8,26 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [1.6.0] - 2026-12-08
+
+Adds a native external frontend slot, bounded trailing context and tool argument redaction, and bilingual integration contracts while preserving the zero-dependency core and frozen `L0` prefix.
+
+### Native External Frontend
+- **Replaceable Frontend Slot (`shinobu_core/ui/frontend_slot.py`, `server/daemon.py`, `server/cli.py`)**:
+  - Added frontend selection, safe static file serving, HEAD and single-range responses, and compatibility metadata while retaining the built-in `/ui` console.
+  - Added bilingual `FRONTEND_PROTOCOL*.md` contracts and `FRONTEND_GUIDE*.md` setup guides.
+
+### Runtime Context & Tool Privacy
+- **Trailing Budget Control & Tool Argument Redaction (`shinobu_core/runtime/orchestrator.py`)**:
+  - Added `trailing_max_bytes` to admit or drop whole trailing context blocks within a UTF-8 byte budget without changing the frozen `L0` prefix.
+  - Redacted credential fields in recorded tool arguments and events while passing original arguments to tool handlers.
+
+### Integration Contracts & CI
+- Added bilingual `PROTOCOL.md` / `PROTOCOL_ZH.md` integration contracts documenting public interfaces and limitations.
+- Added manual CI runs via `workflow_dispatch` alongside the existing push and pull request triggers.
+
+---
+
 ## [1.5.0] - 2026-12-07 — Python 3.15+ Baseline, Real Async Cancel, Transactional Consolidation & Full-Stack Hardening
 
 Upgrades **`shinobu-core`** (`shinobu-public`) to a modern **Python `>= 3.15` zero-dependency (`dependencies = []`)** baseline (including Dockerfile and runtime syntax gate), delivers real async turn cancellation, transactional idempotent sleep consolidation, and public ephemeral/cancel classifier contracts, and closes all concurrency, MCP pipe, HTTP/SSE, and `ResourceWarning` edges (**`520/520` dual-mode tests passing with `-W error::ResourceWarning`**).

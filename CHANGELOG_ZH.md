@@ -8,6 +8,26 @@
 
 ---
 
+## [1.6.0] - 2026-12-08
+
+新增原生外置前端插槽、尾部上下文预算控制与工具参数脱敏，并交付双语集成契约，保持核心零第三方依赖与 `L0` 前缀冻结。
+
+### 原生外置前端
+- **可替换前端插槽（`shinobu_core/ui/frontend_slot.py`, `server/daemon.py`, `server/cli.py`）**：
+  - 新增前端选源、安全静态文件服务、HEAD 与单区间 Range 响应及兼容性元数据，保留内置 `/ui` 控制台。
+  - 新增双语 `FRONTEND_PROTOCOL*.md` 接入契约与 `FRONTEND_GUIDE*.md` 配置指南。
+
+### 运行时上下文与工具隐私
+- **尾部预算控制与工具参数脱敏（`shinobu_core/runtime/orchestrator.py`）**：
+  - 新增 `trailing_max_bytes`，按 UTF-8 字节预算整块接纳或丢弃尾部上下文，不改动冻结的 `L0` 前缀。
+  - 对工具参数记录与事件中的凭据字段脱敏，工具处理函数仍接收原始参数。
+
+### 集成契约与 CI
+- 新增双语 `PROTOCOL.md` / `PROTOCOL_ZH.md` 集成契约，明确公共接口与已知限制。
+- 新增 `workflow_dispatch` 手动触发 CI，保留既有 push 与 pull request 触发器。
+
+---
+
 ## [1.5.0] - 2026-12-07 — Python 3.15+ 基线升级、真实异步取消、事务幂等睡眠整理与全栈加固
 
 将 **`shinobu-core`（`shinobu-public`）** 升级至现代 **Python `>= 3.15` 零第三方依赖（`dependencies = []`）** 基线（同步升级 `Dockerfile` 与语法门禁），交付 `AgySdkEngine` 真实异步取消、事务幂等睡眠记忆整理与分类器公共支线契约重构，并彻底清零 MCP 管道死锁、并发状态竞态与 `ResourceWarning`（裸核与全插件双模 **`520/520` 项单测在 `-W error::ResourceWarning` 下全绿通过**）。
