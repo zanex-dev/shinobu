@@ -20,9 +20,17 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL_ZH.md">协议契约</a> · <a href="FRONTEND_GUIDE_ZH.md">前端换壳傻瓜指南</a> · <a href="FRONTEND_PROTOCOL_ZH.md">AI/开发者前端协议</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="deploy/gcp_setup.md">GCP 7×24 云端部署指南</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
 </p>
 
+**用大白话来说**：Shinobu 是一个能真正帮你干活、换窗口或换设备也不失忆的**个人 AI 伴侣底座**——装在自己电脑上 3 分钟就能开聊，想 24 小时用手机随时找它，也能把同一套大脑直接搬到私有云端继续用。
+
+- **换壳不换魂，外观随心换**：内置 Web 记忆本、透明悬浮桌宠、手机 Telegram，甚至壁纸/主题/Live2D/VRM 外壳都能自由更换，背后的灵魂与记忆始终同源。普通用户想换外观直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)（`/ui` 永久保留为官方救场控制台）；编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。
+- **不止陪聊，真能干活且跨窗不失忆**：自带本地 SQLite 记忆本、聊天随口定提醒与按需语音朗读，并能连接工具和本机工作区一起干活，告别每次开新窗口都要从头自我介绍。
+- **纯本地 3 分钟上手，隐私自己掌控**：核心零第三方依赖、默认仅监听本机 `127.0.0.1`，安装后执行 `shinobu serve` 和 `shinobu ui` 就能开聊（详见下方**快速上手**），进阶随时可按 [GCP 7×24 云端部署指南](deploy/gcp_setup.md) 上云。
+
+> 💡 **阅读提示**：分割线以上尽量用大白话讲清它能干嘛、怎么上手；分割线以下是偏深入的架构、插件与安全细节。如果看到任何没看懂的术语或机制，直接把本页或协议文件发给你的 AI 助手，让它用白话给你讲清楚就行。如果你是来接入或二开的 **AI 编程助手 / 外壳作者**，请直接阅读 [AGENTS.md](AGENTS.md)、[PROTOCOL_ZH.md](PROTOCOL_ZH.md) 与 [FRONTEND_PROTOCOL_ZH.md](FRONTEND_PROTOCOL_ZH.md)。
+
 ---
 
-Shinobu 是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档（`*PROTOCOL*.md`）与 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按 **MIT** 开放，其余指南正文与运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
+Shinobu 是异步个人助手 Harness，**原生支持外置前端插槽**。前端协议文档（`*PROTOCOL*.md`）与 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按 **MIT** 开放，其余指南正文与运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
 
 参见[异步工作流模式](docs/ASYNC_WORKFLOW_PATTERNS.md)与独立的 [opt-in 参考件](extras/)：只读账本提醒和无状态 HTTP 蒸馏。示例不进入核心包、默认不注册，各自 README 明确读写边界。
 

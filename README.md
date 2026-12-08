@@ -20,9 +20,17 @@
   <a href="README.md"><strong>English</strong></a> · <a href="README_ZH.md"><strong>简体中文</strong></a> · <a href="PROTOCOL.md">Protocol</a> · <a href="FRONTEND_GUIDE.md">Change Your Frontend</a> · <a href="FRONTEND_PROTOCOL.md">Frontend Protocol for AI & Developers</a> · <a href="AGENTS.md">Architecture & Agent Map</a> · <a href="deploy/gcp_setup.md">GCP 7×24 Cloud Guide (ZH)</a> · <a href="CHANGELOG.md">Changelog</a>
 </p>
 
+**In plain English**: Shinobu is a **personal AI companion runtime** that actually gets work done and never forgets you across devices — start chatting locally in 3 minutes, or host the exact same brain 24/7 on your private cloud so you can reach it from your phone.
+
+- **Swap the look, keep the soul**: Switch freely between the built-in Web Memory Console, a floating desktop pet, mobile Telegram, or your own custom theme/wallpaper/Live2D/VRM shell while keeping the same backend soul and memory. Want to swap the look? Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md) (`/ui` always opens the built-in rescue console); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md).
+- **Gets real work done & remembers across windows**: Keeps persistent memories and natural-language reminders in a local SQLite store, supports click-to-speak voice, and connects to tools and your workspace instead of resetting context every time you open a new chat.
+- **3-minute local play, private by default**: Zero third-party core dependencies and loopback-only (`127.0.0.1`) by default — run `pip install -e .`, `shinobu serve`, and `shinobu ui` to try it locally (see **Quick Start** below), or scale up with the [GCP 7×24 Cloud Guide](deploy/gcp_setup.md).
+
+> 💡 **Reading Tip**: Everything above the divider is written in plain language so you can quickly see what this does and how to get started. Below the divider are deeper architecture, plugin, and security details. If any term or mechanism feels unfamiliar, just ask your AI assistant to explain it in plain English. If you are an **AI coding agent or frontend shell author**, jump straight to [AGENTS.md](AGENTS.md), [PROTOCOL.md](PROTOCOL.md), and [FRONTEND_PROTOCOL.md](FRONTEND_PROTOCOL.md).
+
 ---
 
-Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. Change the complete shell, theme, wallpaper, or Live2D/VRM stage while keeping the backend soul and memory. Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md). `/ui` always opens the built-in rescue console. The frontend protocol documents (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are **MIT**; remaining guide prose and runtime source remain **PolyForm-Noncommercial-1.0.0**.
+Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. The frontend protocol documents (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are **MIT**; remaining guide prose and runtime source remain **PolyForm-Noncommercial-1.0.0**.
 
 See [asynchronous workflow patterns](docs/ASYNC_WORKFLOW_PATTERNS.md) and the independent [opt-in examples](extras/): local read-only ledger reminders and stateless HTTP distillation. They are excluded from the core package, register nothing by default, and document their read/write boundaries.
 
