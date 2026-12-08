@@ -1,10 +1,12 @@
 # Shinobu（`shinobu-core`）协议与集成契约
 
 <p align="center">
-  <a href="PROTOCOL.md"><strong>English</strong></a> · <a href="PROTOCOL_ZH.md"><strong>简体中文</strong></a> · <a href="README_ZH.md">README</a> · <a href="FRONTEND_PROTOCOL_ZH.md">前端 Harness 协议</a> · <a href="FRONTEND_GUIDE_ZH.md">换壳傻瓜指南</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a>
+  <a href="PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="README_ZH.md">README</a> · <a href="FRONTEND_PROTOCOL_ZH.md">前端 Harness 协议</a> · <a href="FRONTEND_GUIDE_ZH.md">换壳傻瓜指南</a> · <a href="AGENTS.md">架构与模块导览</a> · <a href="CHANGELOG_ZH.md">更新日志</a> · <a href="LICENSE">许可证</a>
 </p>
 
-> **契约基线**：`shinobu-core` **`v1.6.0`** · Python **`>= 3.15`** · 核心依赖：**`[]`（纯标准库）** · 许可证：**`PolyForm-Noncommercial-1.0.0`** · CLI 入口：**`shinobu`**
+> **契约基线**：`shinobu-core` **`v1.6.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) · **运行环境**：Python `>=3.15`（`dependencies = []`） · **CLI**：`shinobu`
+> **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）及 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
+> **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
 本文档定义 `shinobu-core` 微内核的运行时职责边界、Python/线缆协议契约、故障隔离语义、V1 已知长尾限制以及 V2 扩展预留槽位，面向插件开发者、引擎适配方、MCP 桥接开发者与下游前端集成方。
 
@@ -20,7 +22,7 @@
 | Python 运行时 | `requires-python = ">=3.15"` |
 | 核心依赖 | `dependencies = []`（100% Python 标准库） |
 | 可选 Extras | `.[agy-sdk]`（`google-antigravity`）、`.[desktop]`（`PySide6>=6.6`）、`.[tts-edge]`（`edge-tts>=6.1`） |
-| 开源许可 | `PolyForm-Noncommercial-1.0.0` |
+| 非商业源码可见许可 | `PolyForm-Noncommercial-1.0.0` |
 | CLI 入口 | `shinobu = "shinobu_core.server.cli:main"` |
 
 ### 1.2 `shinobu-core` 管什么 / 不管什么
@@ -297,7 +299,7 @@ my_extension = "my_pkg.plugin:create_plugin"
 
 前端负责交互与舞台，后端独占冻结 L0、检索、记忆、工具和轮次编排。任意聊天流或 `/events` 先到 cancelled，都应保留半截文本并解锁输入。既有立绘、TTS、`/v1`、主动气泡与桌宠/社区兼容口完整承接。可选下游聚合 API 返回 404 时，折叠为独立单核模式。
 
-权威详尽的[前端 Harness 协议](FRONTEND_PROTOCOL_ZH.md)（[English](FRONTEND_PROTOCOL.md)）覆盖 daemon 全部现役端点、鉴权、LT-1/LT-5、完整前端代码与验收标准。协议文档及 manifest 模板按 **CC0-1.0 OR MIT** 开放，与运行源码 **PolyForm-Noncommercial-1.0.0** 分离。普通用户直接使用[前端换壳傻瓜指南](FRONTEND_GUIDE_ZH.md)。
+权威详尽的[前端 Harness 协议](FRONTEND_PROTOCOL_ZH.md)（[English](FRONTEND_PROTOCOL.md)）覆盖 daemon 全部现役端点、鉴权、LT-1/LT-5、完整前端代码与验收标准。协议文档及内联极简 `manifest.json` 模板按 **MIT** 开放，与运行源码 **PolyForm-Noncommercial-1.0.0** 分离。普通用户直接使用[前端换壳傻瓜指南](FRONTEND_GUIDE_ZH.md)。
 
 ---
 

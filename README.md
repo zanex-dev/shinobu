@@ -22,7 +22,7 @@
 
 ---
 
-Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. Change the complete shell, theme, wallpaper, or Live2D/VRM stage while keeping the backend soul and memory. Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md). `/ui` always opens the built-in rescue console. The frontend protocol documents and manifest template are **CC0-1.0 OR MIT**; runtime source remains **PolyForm-Noncommercial-1.0.0**.
+Shinobu is an asynchronous personal assistant Harness with a **native replaceable frontend slot**. Change the complete shell, theme, wallpaper, or Live2D/VRM stage while keeping the backend soul and memory. Start with the [copy-and-paste frontend guide](FRONTEND_GUIDE.md); coding agents and shell authors should use the [complete HTTP/SSE frontend protocol](FRONTEND_PROTOCOL.md). `/ui` always opens the built-in rescue console. The frontend protocol documents (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are **MIT**; remaining guide prose and runtime source remain **PolyForm-Noncommercial-1.0.0**.
 
 See [asynchronous workflow patterns](docs/ASYNC_WORKFLOW_PATTERNS.md) and the independent [opt-in examples](extras/): local read-only ledger reminders and stateless HTTP distillation. They are excluded from the core package, register nothing by default, and document their read/write boundaries.
 
@@ -252,7 +252,10 @@ my_extension = "my_pkg.plugin:create_plugin"
 
 ## ⚠️ Disclaimer & License
 
-- This project is an open-source technical framework for personal AI runtime orchestration and local/cloud automation. Users are solely responsible for configuring their own API credentials, cloud budgets, firewall rules, and compliance with third-party platform terms of service.
+- This project is a Noncommercial Source-Available technical framework for personal AI runtime orchestration and local/cloud automation. Users are solely responsible for configuring their own API credentials, cloud budgets, firewall rules, and compliance with third-party platform terms of service.
 - Never commit real API keys, bearer tokens, private Tailscale hostnames, or personal data into public forks.
-- Licensed under the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`) — **free for personal, educational, and noncommercial use; commercial use, paid SaaS, bundling, or resale of the code or `assets/` artwork is strictly prohibited** without prior written authorization from zanex-dev.
-- `Required Notice: Copyright (c) 2026 zanex (zanex-dev) (https://github.com/zanex-dev/shinobu)`
+- Except for MIT-exempt materials and third-party materials with their own notices, all other repository files use the [PolyForm Noncommercial License 1.0.0](LICENSE) (`PolyForm-Noncommercial-1.0.0`, Noncommercial Source-Available). Noncommercial use is permitted under its terms; uses outside its Permitted Purpose require prior written authorization from zanex-dev.
+- Public protocol specifications (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing the specification, templates, or substantial portions thereof. Copyright (c) 2026 zanex-dev.
+
+- `Required Notice: Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev) | Source: https://github.com/zanex-dev/shinobu. Licensed under PolyForm Noncommercial License 1.0.0. For PolyForm Noncommercial License 1.0.0 materials only, uses outside its Permitted Purpose require prior written authorization from zanex-dev. MIT materials in Dual-License Scope are excluded.`
+- **Contributions**: Issues and discussions are welcome; without a prior written contributor license agreement granting `zanex-dev` commercial dual-licensing rights, external code pull requests are not merged and external copyrightable patches or contributions submitted via Issues, Discussions, or other channels are not incorporated (factual feedback may be independently re-implemented).

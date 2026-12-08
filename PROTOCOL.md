@@ -1,10 +1,12 @@
 # Shinobu (`shinobu-core`) Protocol & Integration Contract
 
 <p align="center">
-  <a href="PROTOCOL.md"><strong>English</strong></a> · <a href="PROTOCOL_ZH.md"><strong>简体中文</strong></a> · <a href="README.md">README</a> · <a href="FRONTEND_PROTOCOL.md">Frontend Harness Protocol</a> · <a href="FRONTEND_GUIDE.md">Frontend Guide</a> · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a>
+  <strong>English</strong> · <a href="PROTOCOL_ZH.md">简体中文</a> · <a href="README.md">README</a> · <a href="FRONTEND_PROTOCOL.md">Frontend Harness Protocol</a> · <a href="FRONTEND_GUIDE.md">Frontend Guide</a> · <a href="AGENTS.md">Architecture &amp; Agent Map</a> · <a href="CHANGELOG.md">Changelog</a> · <a href="LICENSE">License</a>
 </p>
 
-> **Contract Baseline**: `shinobu-core` **`v1.6.0`** · Python **`>= 3.15`** · Core Dependencies: **`[]` (pure standard library)** · License: **`PolyForm-Noncommercial-1.0.0`** · CLI Entry Point: **`shinobu`**
+> **Contract Baseline**: `shinobu-core` **`v1.6.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) · **Runtime**: Python `>=3.15` (`dependencies = []`) · **CLI**: `shinobu`
+> **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev.
+> **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
 This specification defines the runtime boundaries, wire/Python contracts, fault-isolation semantics, known V1 limitations, and V2 extension slots of `shinobu-core`. It is intended for plugin authors, engine integrators, MCP bridge builders, and downstream frontends.
 
@@ -297,7 +299,7 @@ Replaceable browser shells, skins, wallpapers, and Live2D/VRM stages are core ca
 
 Frontends own interaction and display, while the backend owns frozen L0, retrieval, memory, tools, and turn orchestration. Preserve partial text and unlock input when `cancelled` arrives on either the chat stream or `/events`. Existing avatar, TTS, `/v1`, bubble, and desktop/community interfaces remain first-class surfaces. Optional downstream aggregate APIs returning 404 must collapse to standalone core mode.
 
-The authoritative [Frontend Harness Protocol](FRONTEND_PROTOCOL.md) ([中文](FRONTEND_PROTOCOL_ZH.md)) documents every active daemon endpoint, authentication, LT-1/LT-5 handling, complete frontend examples, and acceptance criteria. It and its manifest template use **CC0-1.0 OR MIT**, independently of the runtime's **PolyForm-Noncommercial-1.0.0** license. Users can follow the [no-code frontend guide](FRONTEND_GUIDE.md).
+The authoritative [Frontend Harness Protocol](FRONTEND_PROTOCOL.md) ([中文](FRONTEND_PROTOCOL_ZH.md)) documents every active daemon endpoint, authentication, LT-1/LT-5 handling, complete frontend examples, and acceptance criteria. It and its inline minimal `manifest.json` template use **MIT**, independently of the runtime's **PolyForm-Noncommercial-1.0.0** license. Users can follow the [no-code frontend guide](FRONTEND_GUIDE.md).
 
 ---
 

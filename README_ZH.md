@@ -22,7 +22,7 @@
 
 ---
 
-Shinobu 是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档与 manifest 模板按 **CC0-1.0 OR MIT** 开放，运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
+Shinobu 是异步个人助手 Harness，**原生支持外置前端插槽**：整壳、主题、壁纸、Live2D/VRM 舞台均可自由更换，同时保留后端灵魂与记忆。普通用户直接看[复制即用的换壳指南](FRONTEND_GUIDE_ZH.md)，编码 AI 与外壳作者看[完整 HTTP/SSE 前端协议](FRONTEND_PROTOCOL_ZH.md)。`/ui` 永久保留为官方救场控制台。前端协议文档（`*PROTOCOL*.md`）与 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按 **MIT** 开放，其余指南正文与运行源码仍为 **PolyForm-Noncommercial-1.0.0**。
 
 参见[异步工作流模式](docs/ASYNC_WORKFLOW_PATTERNS.md)与独立的 [opt-in 参考件](extras/)：只读账本提醒和无状态 HTTP 蒸馏。示例不进入核心包、默认不注册，各自 README 明确读写边界。
 
@@ -250,9 +250,12 @@ my_extension = "my_pkg.plugin:create_plugin"
 
 ---
 
-## ⚠️ 免责声明与开源许可
+## ⚠️ 免责声明与许可
 
-- 本项目为开源技术框架，仅用于个人 AI 运行时编排与本地/云端自动化实验。请使用者自行妥善保管 API 密钥、配置云端预算告警与防火墙策略，并遵守所用第三方平台的服务条款。
+- 本项目为非商业源码可见技术框架，适用于个人非商业 AI 运行时编排、本地/云端自动化实验等 Permitted Purpose 场景。请使用者自行妥善保管 API 密钥、配置云端预算告警与防火墙策略，并遵守所用第三方平台的服务条款。
 - 严禁将任何真实密钥、Bearer Token、个人路径或私有 Tailscale 域名提交至公开仓库。
-- 本项目基于 [PolyForm Noncommercial License 1.0.0](LICENSE)（`PolyForm-Noncommercial-1.0.0`）发布 —— **个人学习、自用与非营利研究免费开放；严禁将本项目代码或 `assets/` 视觉头图及美术素材用于任何商业用途、付费服务、打包倒卖或二次售卖**，商业授权请联系作者 zanex-dev。
-- `Required Notice: Copyright (c) 2026 zanex (zanex-dev) (https://github.com/zanex-dev/shinobu)`
+- 除 MIT 白名单及自带声明的第三方材料外，全仓其余文件适用 [PolyForm Noncommercial License 1.0.0](LICENSE)（`PolyForm-Noncommercial-1.0.0`，非商业源码可见许可）。非商业用途按其条款开放；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
+- 公开协议规范（`*PROTOCOL*.md`）及 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。Copyright (c) 2026 zanex-dev。
+
+- `Required Notice: Copyright (c) 2026 zanex-dev (https://github.com/zanex-dev) | Source: https://github.com/zanex-dev/shinobu. Licensed under PolyForm Noncommercial License 1.0.0. For PolyForm Noncommercial License 1.0.0 materials only, uses outside its Permitted Purpose require prior written authorization from zanex-dev. MIT materials in Dual-License Scope are excluded.`
+- **外部贡献**：欢迎通过 Issue 交流与反馈；在未事先签署允许 `zanex-dev` 进行商业双许可的书面贡献者授权协议前，本仓库暂不合并外部代码 PR，也不直接采纳通过 Issue、Discussion 或其他渠道提交的外部可版权代码/文档补丁（无书面协议时仅可基于事实性问题反馈独立实现）。

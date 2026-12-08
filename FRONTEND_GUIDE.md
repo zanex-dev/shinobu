@@ -39,6 +39,8 @@ nano "$HOME/.shinobu/frontend/manifest.json"
 
 Save this as the entire manifest.json, using UTF-8 plain text:
 
+> **License Note**: Only the minimal inline `manifest.json` snippet (`{"active": true}`) below is licensed under MIT per the root [`LICENSE`](LICENSE) Dual-License Scope; the rest of this guide and all implementation examples remain under `PolyForm-Noncommercial-1.0.0`.
+
 ```json
 {"active": true}
 ```

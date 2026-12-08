@@ -1,15 +1,16 @@
 [build-system]
-requires = ["setuptools>=68.0"]
+requires = ["setuptools>=77.0.3"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "shinobu-core"
 version = "1.6.0"
 description = "Zero-dependency microkernel, protocol contracts, and fault-isolated plugin foundation for Shinobu."
-license = { text = "PolyForm-Noncommercial-1.0.0" }
+license = "PolyForm-Noncommercial-1.0.0"
+license-files = ["LICENSE"]
 requires-python = ">=3.15"
 authors = [
-    { name = "zanex", email = "310354113+zanex-dev@users.noreply.github.com" }
+    { name = "zanex-dev", email = "310354113+zanex-dev@users.noreply.github.com" }
 ]
 keywords = [
     "shinobu",
@@ -38,6 +39,7 @@ shinobu = "shinobu_core.server.cli:main"
 [project.urls]
 Homepage = "https://github.com/zanex-dev/shinobu"
 Repository = "https://github.com/zanex-dev/shinobu"
+Author = "https://github.com/zanex-dev"
 Issues = "https://github.com/zanex-dev/shinobu/issues"
 
 [tool.setuptools.packages.find]

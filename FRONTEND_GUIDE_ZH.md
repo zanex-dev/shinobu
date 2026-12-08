@@ -39,6 +39,8 @@ nano "$HOME/.shinobu/frontend/manifest.json"
 
 把 manifest.json 保存成以下内容，使用 UTF-8 纯文本：
 
+> **许可提示**：仅下方内联极简 `manifest.json` 模板（`{"active": true}`）按仓根 [`LICENSE`](LICENSE) 的 Dual-License Scope 采用 MIT 许可；本指南其余正文与全部实现代码均适用 `PolyForm-Noncommercial-1.0.0`。
+
 ```json
 {"active": true}
 ```

@@ -1,10 +1,14 @@
 # 忍野忍前端 Harness 开放协议
 
-[English](FRONTEND_PROTOCOL.md) · [简体中文](FRONTEND_PROTOCOL_ZH.md) · [零代码换壳指南](FRONTEND_GUIDE_ZH.md) · [底座协议](PROTOCOL_ZH.md)
+<p align="center">
+  <a href="FRONTEND_PROTOCOL.md">English</a> · <strong>简体中文</strong> · <a href="FRONTEND_GUIDE_ZH.md">零代码换壳指南</a> · <a href="PROTOCOL_ZH.md">底座协议</a> · <a href="README_ZH.md">README</a> · <a href="LICENSE">许可证</a>
+</p>
 
-**双许可边界**：本文件、`FRONTEND_PROTOCOL.md` 以及下文的前端 `manifest.json` 模板均按 **CC0-1.0 OR MIT** 双许可开放，由使用者任选其一。任何开源或商业前端、社区外壳均可自由实现本协议。此授权仅覆盖协议文档与模板；`shinobu_core` 运行源码仍受 **PolyForm-Noncommercial-1.0.0** 保护，不因此重新授权运行源码或第三方模型、立绘、字体与音频。
+> **契约基线**：`shinobu-core` **`v1.6.0`** · **作者**：[`琢玹 (zanex-dev)`](https://github.com/zanex-dev) · **源仓**：[`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) · **运行环境**：Python `>=3.15`（`dependencies = []`）
+> **双许可边界**：本仓公开协议规范文档（`*PROTOCOL*.md`）及 `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` 中的内联极简前端 `manifest.json` 模板（`{"active": true}`）按纯 [MIT](https://spdx.org/licenses/MIT.html) 条款开放，复制或再分发本协议规范、模板及其实质部分时须保留版权与许可声明。除上述白名单及自带声明的第三方材料外，其余全部文件均受 **`PolyForm-Noncommercial-1.0.0`** 非商业源码可见许可（[`LICENSE`](LICENSE)）约束；超出 Permitted Purpose 的使用须事先取得 zanex-dev 书面授权。
+> **MIT 署名**：Copyright (c) 2026 zanex-dev。再分发时须保留版权与许可声明。
 
-源码基线：`shinobu-core` 1.6.0、Python >=3.15、`dependencies = []`。本文逐项对照 `server/daemon.py`、`server/cli.py`、`ui/frontend_slot.py`、`ui/avatar.py`、`cloud/tts_router.py`、`protocol/events.py`、`runtime/state_machine.py` 核验；这些路径均相对于 `shinobu_core/`。JSON 中的 ID、时间戳为示例值，不代表新增默认配置。
+本文逐项对照 `server/daemon.py`、`server/cli.py`、`ui/frontend_slot.py`、`ui/avatar.py`、`cloud/tts_router.py`、`protocol/events.py`、`runtime/state_machine.py` 核验；这些路径均相对于 `shinobu_core/`。JSON 中的 ID、时间戳为示例值，不代表新增默认配置。
 
 ## 1. 一个助手 Harness，多种可替换舞台
 
@@ -41,7 +45,7 @@ shinobu-core daemon（回环 HTTP + 原生外置前端插槽）
 
 显式 `manifest_dir` 会替代 `<home>/frontend` 探测。高优先级目录无效时直接回退内置，不继续尝试低优先级来源。参数与环境变量来源无需 manifest，也不受其中 `active` 开关影响。`<home>` 默认取 `$SHINOBU_HOME` 或 `~/.shinobu`，可用全局参数 `shinobu --home <目录>` 覆盖。
 
-最小前端模板（UTF-8 JSON 对象，CC0-1.0 OR MIT）：
+最小前端模板（UTF-8 JSON 对象，MIT）：
 
 ```json
 {"active": true}

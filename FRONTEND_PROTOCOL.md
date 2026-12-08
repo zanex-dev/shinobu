@@ -1,10 +1,14 @@
 # Shinobu Frontend Harness Protocol
 
-[English](FRONTEND_PROTOCOL.md) · [简体中文](FRONTEND_PROTOCOL_ZH.md) · [No-code guide](FRONTEND_GUIDE.md) · [Core protocol](PROTOCOL.md)
+<p align="center">
+  <strong>English</strong> · <a href="FRONTEND_PROTOCOL_ZH.md">简体中文</a> · <a href="FRONTEND_GUIDE.md">No-code guide</a> · <a href="PROTOCOL.md">Core protocol</a> · <a href="README.md">README</a> · <a href="LICENSE">License</a>
+</p>
 
-**License boundary:** this document, `FRONTEND_PROTOCOL_ZH.md`, and the frontend `manifest.json` template below are offered under **CC0-1.0 OR MIT**, at the implementer's choice. Anyone may implement the protocol in open-source or commercial frontends and community shells. This grant covers the protocol documents and template; `shinobu_core` runtime source remains licensed under **PolyForm-Noncommercial-1.0.0**. It does not relicense runtime code or third-party models, art, fonts, or audio.
+> **Contract Baseline**: `shinobu-core` **`v1.6.0`** · **Author**: [`zanex-dev`](https://github.com/zanex-dev) · **Repo**: [`zanex-dev/shinobu`](https://github.com/zanex-dev/shinobu) · **Runtime**: Python `>=3.15` (`dependencies = []`)
+> **License Boundary**: Public protocol specifications (`*PROTOCOL*.md`) and the inline minimal frontend `manifest.json` template (`{"active": true}`) in `FRONTEND_PROTOCOL*.md` / `FRONTEND_GUIDE*.md` are licensed under [MIT](https://spdx.org/licenses/MIT.html); retain the copyright and permission notice when copying or redistributing this specification, its templates, or substantial portions thereof. Except for this whitelist and third-party materials with their own notices, all other files remain under the **`PolyForm-Noncommercial-1.0.0`** Noncommercial Source-Available license ([`LICENSE`](LICENSE)); uses outside its Permitted Purpose require prior written authorization from zanex-dev.
+> **MIT Notice**: Copyright (c) 2026 zanex-dev. Retain the copyright and permission notice when redistributing.
 
-Source baseline: `shinobu-core` 1.6.0, Python >=3.15, `dependencies = []`. Contracts below are checked against `server/daemon.py`, `server/cli.py`, `ui/frontend_slot.py`, `ui/avatar.py`, `cloud/tts_router.py`, `protocol/events.py`, and `runtime/state_machine.py`. Paths under those names are relative to `shinobu_core/`. JSON examples use illustrative IDs and timestamps; they are not additional defaults.
+Contracts below are checked against `server/daemon.py`, `server/cli.py`, `ui/frontend_slot.py`, `ui/avatar.py`, `cloud/tts_router.py`, `protocol/events.py`, and `runtime/state_machine.py`. Paths under those names are relative to `shinobu_core/`. JSON examples use illustrative IDs and timestamps; they are not additional defaults.
 
 ## 1. One assistant Harness, replaceable stages
 
@@ -41,7 +45,7 @@ Selection happens when constructing `DaemonServer`; restart the daemon to select
 
 An explicit `manifest_dir` replaces `<home>/frontend` probing. A bad higher-priority directory falls back to built-in; it does not try a lower-priority source. Argument/environment sources do not require a manifest and ignore its activation flag. `<home>` defaults to `$SHINOBU_HOME` or `~/.shinobu`; global `shinobu --home <directory>` overrides it.
 
-Minimal frontend manifest (UTF-8 JSON object; CC0-1.0 OR MIT):
+Minimal frontend manifest (UTF-8 JSON object; MIT):
 
 ```json
 {"active": true}
