@@ -8,6 +8,18 @@
 
 ---
 
+## [Unreleased]
+
+### 新增与安全加固
+- **头像安装器/Notebook 安全加固与可选异步工作流示例（`shinobu_core/ui/avatar_installer.py`、`notebooks/`、`extras/`、`docs/ASYNC_WORKFLOW_PATTERNS.md`）**：
+  - 回移头像安装器与 Colab TTS Notebook 安全加固，并补齐专项单测（`tests/test_avatar_installer.py`）。
+  - 新增两组默认不注册、完全独立的可选异步工作流示例（`extras/readonly-ledger-sensor/` 与 `extras/shadow-distill-example/`）及模式文档，保持核心零耦合。
+
+### 文档与元数据
+- 对齐 PolyForm NC 1.0 核心 + MIT 协议/模板边界声明与 PEP 639 包元数据，在双语 README 补充白话导读、AI 阅读指引及实时 GitHub Actions CI 徽章。
+
+---
+
 ## [1.6.0] - 2026-12-08
 
 新增原生外置前端插槽、尾部上下文预算控制与工具参数脱敏，并交付双语集成契约，保持核心零第三方依赖与 `L0` 前缀冻结。

@@ -9,6 +9,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/zanex-dev/shinobu/actions/workflows/ci.yml"><img src="https://github.com/zanex-dev/shinobu/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/version-v1.6.0-be123c" alt="Version v1.6.0" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-PolyForm%20Noncommercial%201.0.0-e11d48.svg" alt="License: PolyForm Noncommercial 1.0.0" /></a>
   <a href="pyproject.toml"><img src="https://img.shields.io/badge/python-3.15%2B%20(0%20deps)-3776AB.svg" alt="Python 3.15+ (0 deps)" /></a>

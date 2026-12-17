@@ -8,6 +8,18 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 
 ---
 
+## [Unreleased]
+
+### Added & Security
+- **Avatar/Notebook Hardening & Opt-In Async Workflow Examples (`shinobu_core/ui/avatar_installer.py`, `notebooks/`, `extras/`, `docs/ASYNC_WORKFLOW_PATTERNS.md`)**:
+  - Backported avatar installer & Colab TTS notebook security hardening with dedicated unit test coverage (`tests/test_avatar_installer.py`).
+  - Added two isolated, opt-in async workflow examples (`extras/readonly-ledger-sensor/` and `extras/shadow-distill-example/`) plus pattern documentation without registering anything in the core package by default.
+
+### Documentation & Metadata
+- Aligned PolyForm NC 1.0 core + MIT protocol/template boundary declarations with PEP 639 package metadata, added plain-language bilingual README intros and AI reading guides, and added live GitHub Actions CI badges.
+
+---
+
 ## [1.6.0] - 2026-12-08
 
 Adds a native external frontend slot, bounded trailing context and tool argument redaction, and bilingual integration contracts while preserving the zero-dependency core and frozen `L0` prefix.
